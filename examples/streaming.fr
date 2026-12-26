@@ -1,0 +1,74 @@
+use std::io::Cursor;
+
+use msgpack::{Deserializer, Serializer, Timestamp, Value};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct LogEntry {
+    seq: u64,
+    level: String,
+    message: String,
+    ts: Timestamp,
+}
+
+fn main() {
+    let entries = vec![
+        LogEntry {
+            seq: 1,
+            level: "INFO".to_string(),
+            message: "service started".to_string(),
+            ts: Timestamp::from_unix_secs(1_735_171_200),
+        },
+        LogEntry {
+            seq: 2,
+            level: "WARN".to_string(),
+            message: "high latency detected".to_string(),
+            ts: Timestamp::new(1_735_171_205, 500_000_000).unwrap(),
+        },
+        LogEntry {
+            seq: 3,
+            level: "INFO".to_string(),
+            message: "recovered".to_string(),
+            ts: Timestamp::from_unix_secs(1_735_171_210),
+        },
+    ];
+
+    // Write multiple values sequentially into a streaming Serializer.
+    let mut ser = Serializer::new(Vec::<u8>::new());
+    for entry in entries.iter() {
+        entry.serialize(&mut ser).unwrap();
+    }
+    let stream_bytes = ser.into_inner();
+    println!("Encoded {} entries into {} bytes", entries.len(), stream_bytes.len());
+
+    // Stream back from an std::io::Read (IoRead) using StreamDeserializer.
+    let cursor = Cursor::new(stream_bytes.clone());
+    let mut stream = Deserializer::from_reader(cursor).into_iter::<LogEntry>();
+    let mut decoded = Vec::new();
+    while let Some(item) = stream.next() {
+        let entry = item.unwrap();
+        println!(
+            "  #{} [{}] {} (offset={})",
+            entry.seq,
+            entry.level,
+            entry.message,
+            stream.byte_offset()
+        );
+        decoded.push(entry);
+    }
+    assert_eq!(decoded, entries);
+
+    // The same stream can also be inspected dynamically as msgpack::Value.
+    let value_stream = Deserializer::from_reader(Cursor::new(stream_bytes)).into_iter::<Value>();
+    let levels: Vec<String> = value_stream
+        .map(|v| {
+            v.unwrap()
+                .get("level")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    println!("Streamed levels via Value DOM: {:?}", levels);
+}

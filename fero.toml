@@ -1,6 +1,6 @@
 [package]
 name = "msgpack"
-version = "0.1.0"
+version = "0.1.1"
 description = "MessagePack binary serializer, deserializer, streaming reader/writer, and Value DOM with serde support"
 license = "MIT"
 repository = "https://github.com/fero-crates/msgpack"

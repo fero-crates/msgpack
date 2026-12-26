@@ -502,8 +502,7 @@ impl<'de, 'a, R: Read<'de>> SeqAccess<'de> for MsgPackSeqAccess<'a, R> {
     }
 
     fn size_hint(&self) -> Option<usize> {
-        // Avoid trusting untrusted huge length prefixes for pre-allocation.
-        Some((*self.remaining).min(1024))
+        Some(*self.remaining)
     }
 }
 
@@ -538,7 +537,7 @@ impl<'de, 'a, R: Read<'de>> MapAccess<'de> for MsgPackMapAccess<'a, R> {
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some((*self.remaining).min(1024))
+        Some(*self.remaining)
     }
 }
 

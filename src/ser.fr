@@ -106,6 +106,7 @@ fn to_buf<T: Serialize + ?Sized>(value: &T, named: bool) -> Result<Vec<u8>> {
         named,
         depth: 0,
         keep: true,
+        patch_lock: 0,
     };
     value.serialize(&mut ser)?;
     Ok(ser.out)
@@ -122,6 +123,7 @@ pub struct Serializer<W> {
     named: bool,
     depth: usize,
     keep: bool,
+    patch_lock: usize,
 }
 
 impl<W: io::Write> Serializer<W> {
@@ -138,6 +140,7 @@ impl<W: io::Write> Serializer<W> {
             named: true,
             depth: 0,
             keep: false,
+            patch_lock: 0,
         }
     }
 
@@ -149,6 +152,7 @@ impl<W: io::Write> Serializer<W> {
             named: false,
             depth: 0,
             keep: false,
+            patch_lock: 0,
         }
     }
 
@@ -180,7 +184,7 @@ impl<W: io::Write> Serializer<W> {
     }
 
     fn maybe_spill(&mut self) -> Result<()> {
-        if self.out.len() >= SPILL {
+        if self.patch_lock == 0 && self.out.len() >= SPILL {
             return self.flush_buf();
         }
         Ok(())
@@ -200,6 +204,10 @@ pub struct Compound<'a, W> {
     // When the length is unknown ahead of time (e.g. serialize_seq(None)),
     // elements are buffered here and prefixed with the header on `end()`.
     buffered: Option<BufferedCompound>,
+    // For structs and struct variants, track the written length header so
+    // `skip_field` calls that reduce the emitted count below the initial hint
+    // can patch the header in place on `end()`.
+    patched: Option<PatchedCompound>,
     finished: bool,
 }
 
@@ -207,6 +215,9 @@ impl<'a, W> std::ops::Drop for Compound<'a, W> {
     fn drop(&mut self) {
         if !self.finished {
             self.ser.depth -= 1;
+            if self.patched.is_some() {
+                self.ser.patch_lock -= 1;
+            }
         }
     }
 }
@@ -217,12 +228,21 @@ struct BufferedCompound {
     buf: Vec<u8>,
 }
 
+struct PatchedCompound {
+    is_map: bool,
+    expected_len: usize,
+    count: usize,
+    header_pos: usize,
+    header_len: usize,
+}
+
 impl<'a, W: io::Write> Compound<'a, W> {
     fn known(ser: &'a mut Serializer<W>) -> Compound<'a, W> {
         ser.depth += 1;
         Compound {
             ser,
             buffered: None,
+            patched: None,
             finished: false,
         }
     }
@@ -235,6 +255,30 @@ impl<'a, W: io::Write> Compound<'a, W> {
                 is_map,
                 count: 0,
                 buf: Vec::new(),
+            }),
+            patched: None,
+            finished: false,
+        }
+    }
+
+    fn patched(
+        ser: &'a mut Serializer<W>,
+        is_map: bool,
+        expected_len: usize,
+        header_pos: usize,
+        header_len: usize,
+    ) -> Compound<'a, W> {
+        ser.depth += 1;
+        ser.patch_lock += 1;
+        Compound {
+            ser,
+            buffered: None,
+            patched: Some(PatchedCompound {
+                is_map,
+                expected_len,
+                count: 0,
+                header_pos,
+                header_len,
             }),
             finished: false,
         }
@@ -249,6 +293,7 @@ impl<'a, W: io::Write> Compound<'a, W> {
                     named: self.ser.named,
                     depth: self.ser.depth,
                     keep: true,
+                    patch_lock: 0,
                 };
                 let res = value.serialize(&mut inner);
                 b.buf = inner.out;
@@ -270,8 +315,44 @@ impl<'a, W: io::Write> Compound<'a, W> {
             }
             self.ser.out.extend_from_slice(b.buf.as_slice());
         }
+        if let Some(p) = self.patched.take() {
+            self.ser.patch_lock -= 1;
+            if p.count != p.expected_len {
+                let mut hdr = Vec::with_capacity(5);
+                if p.is_map {
+                    wire::write_map_len(&mut hdr, p.count)?;
+                } else {
+                    wire::write_array_len(&mut hdr, p.count)?;
+                }
+                let new_hlen = hdr.len();
+                let body_pos = p.header_pos + p.header_len;
+                let old_len = self.ser.out.len();
+                if new_hlen < p.header_len {
+                    let diff = p.header_len - new_hlen;
+                    for i in body_pos..old_len {
+                        let byte = self.ser.out[i];
+                        self.ser.out[i - diff] = byte;
+                    }
+                    self.ser.out.truncate(old_len - diff);
+                } else if new_hlen > p.header_len {
+                    let diff = new_hlen - p.header_len;
+                    self.ser.out.resize(old_len + diff, 0u8);
+                    let mut i = old_len;
+                    while i > body_pos {
+                        i -= 1;
+                        let byte = self.ser.out[i];
+                        self.ser.out[i + diff] = byte;
+                    }
+                }
+                self.ser.out[p.header_pos..p.header_pos + new_hlen]
+                    .copy_from_slice(&hdr[..new_hlen]);
+            }
+        }
         self.finished = true;
         self.ser.depth -= 1;
+        if self.ser.depth > 0 {
+            self.ser.maybe_spill()?;
+        }
         self.ser.finish_value()
     }
 }
@@ -356,11 +437,18 @@ impl<'a, W: io::Write> SerializeStruct for Compound<'a, W> {
     type Error = Error;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        if let Some(p) = &mut self.patched {
+            p.count += 1;
+        }
         self.ser.maybe_spill()?;
         if self.ser.named {
             wire::write_str(&mut self.ser.out, key)?;
         }
         value.serialize(&mut *self.ser)
+    }
+
+    fn skip_field(&mut self, _key: &str) -> Result<()> {
+        Ok(())
     }
 
     fn end(self) -> Result<()> {
@@ -373,11 +461,18 @@ impl<'a, W: io::Write> SerializeStructVariant for Compound<'a, W> {
     type Error = Error;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        if let Some(p) = &mut self.patched {
+            p.count += 1;
+        }
         self.ser.maybe_spill()?;
         if self.ser.named {
             wire::write_str(&mut self.ser.out, key)?;
         }
         value.serialize(&mut *self.ser)
+    }
+
+    fn skip_field(&mut self, _key: &str) -> Result<()> {
+        Ok(())
     }
 
     fn end(self) -> Result<()> {
@@ -580,12 +675,17 @@ impl<'a, W: io::Write> SerdeSerializer for &'a mut Serializer<W> {
     }
 
     fn serialize_struct(self, _name: &str, len: usize) -> Result<Compound<'a, W>> {
+        self.maybe_spill()?;
+        let header_pos = self.out.len();
         if self.named {
             wire::write_map_len(&mut self.out, len)?;
         } else {
             wire::write_array_len(&mut self.out, len)?;
         }
-        Ok(Compound::known(self))
+        let header_len = self.out.len() - header_pos;
+        Ok(Compound::patched(
+            self, self.named, len, header_pos, header_len,
+        ))
     }
 
     fn serialize_struct_variant(
@@ -595,18 +695,23 @@ impl<'a, W: io::Write> SerdeSerializer for &'a mut Serializer<W> {
         variant: &str,
         len: usize,
     ) -> Result<Compound<'a, W>> {
+        self.maybe_spill()?;
         wire::write_map_len(&mut self.out, 1)?;
         if self.named {
             wire::write_str(&mut self.out, variant)?;
         } else {
             wire::write_uint(&mut self.out, variant_index as u64);
         }
+        let header_pos = self.out.len();
         if self.named {
             wire::write_map_len(&mut self.out, len)?;
         } else {
             wire::write_array_len(&mut self.out, len)?;
         }
-        Ok(Compound::known(self))
+        let header_len = self.out.len() - header_pos;
+        Ok(Compound::patched(
+            self, self.named, len, header_pos, header_len,
+        ))
     }
 }
 

@@ -192,4 +192,127 @@ mod tests {
         assert!(Timestamp::from_ext(&Ext::new(1, vec![0, 0, 0, 0])).is_err());
         assert!(Value::Nil.is_nil());
     }
+
+    #[test]
+    fn handwritten_struct_skip_field() {
+        use serde::ser::{Serialize, SerializeStruct, SerializeStructVariant, Serializer};
+
+        struct ManualSkip {
+            hint_len: usize,
+            emit_count: usize,
+            skip_count: usize,
+        }
+
+        impl Serialize for ManualSkip {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut st = serializer.serialize_struct("ManualSkip", self.hint_len)?;
+                for i in 0..self.emit_count {
+                    let key = format!("k{}", i);
+                    st.serialize_field(key.as_str(), &(i as u32))?;
+                }
+                for i in 0..self.skip_count {
+                    let key = format!("s{}", i);
+                    st.skip_field(key.as_str())?;
+                }
+                st.end()
+            }
+        }
+
+        // Named mode: hint 3, emit 2, skip 1 -> valid 2-entry map.
+        let s = ManualSkip {
+            hint_len: 3,
+            emit_count: 2,
+            skip_count: 1,
+        };
+        let bytes = crate::to_vec(&s).unwrap();
+        let val: Value = crate::from_slice(bytes.as_slice()).unwrap();
+        assert_eq!(val.as_map().unwrap().len(), 2);
+        assert_eq!(val.get("k0").unwrap().as_u64(), Some(0));
+        assert_eq!(val.get("k1").unwrap().as_u64(), Some(1));
+
+        // Compact mode: hint 3, emit 2, skip 1 -> valid 2-element array.
+        let compact = crate::to_vec_compact(&s).unwrap();
+        let cval: Value = crate::from_slice(compact.as_slice()).unwrap();
+        assert_eq!(cval.as_array().unwrap().len(), 2);
+        assert_eq!(cval.get_index(0).unwrap().as_u64(), Some(0));
+        assert_eq!(cval.get_index(1).unwrap().as_u64(), Some(1));
+
+        // Header shrinks from map16 (3 bytes) to fixmap (1 byte): hint 20, emit 10.
+        let shrink = ManualSkip {
+            hint_len: 20,
+            emit_count: 10,
+            skip_count: 10,
+        };
+        let shrink_bytes = crate::to_vec(&shrink).unwrap();
+        assert_eq!(shrink_bytes[0], 0x80 | 10);
+        let sval: Value = crate::from_slice(shrink_bytes.as_slice()).unwrap();
+        assert_eq!(sval.as_map().unwrap().len(), 10);
+        assert_eq!(sval.get("k9").unwrap().as_u64(), Some(9));
+
+        // Header grows from fixmap (1 byte) to map16 (3 bytes): hint 1, emit 20.
+        let grow = ManualSkip {
+            hint_len: 1,
+            emit_count: 20,
+            skip_count: 0,
+        };
+        let grow_bytes = crate::to_vec(&grow).unwrap();
+        assert_eq!(grow_bytes[0], 0xde);
+        let gval: Value = crate::from_slice(grow_bytes.as_slice()).unwrap();
+        assert_eq!(gval.as_map().unwrap().len(), 20);
+        assert_eq!(gval.get("k19").unwrap().as_u64(), Some(19));
+
+        // Struct variant with skip_field.
+        struct VariantSkip;
+        impl Serialize for VariantSkip {
+            fn serialize<S: Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut sv = serializer.serialize_struct_variant("E", 0, "V", 3)?;
+                sv.serialize_field("a", &1u32)?;
+                sv.skip_field("b")?;
+                sv.serialize_field("c", &3u32)?;
+                sv.end()
+            }
+        }
+        let vbytes = crate::to_vec(&VariantSkip).unwrap();
+        let vval: Value = crate::from_slice(vbytes.as_slice()).unwrap();
+        let inner = vval.get("V").unwrap();
+        assert_eq!(inner.as_map().unwrap().len(), 2);
+        assert_eq!(inner.get("a").unwrap().as_u64(), Some(1));
+        assert_eq!(inner.get("c").unwrap().as_u64(), Some(3));
+    }
+
+    #[test]
+    fn large_collections_and_untrusted_size_hint() {
+        use std::collections::BTreeMap;
+
+        let mut nums = Vec::with_capacity(2500);
+        for i in 0..2500i32 {
+            nums.push(i * 3 - 500);
+        }
+        let encoded = crate::to_vec(&nums).unwrap();
+        let decoded: Vec<i32> = crate::from_slice(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, nums);
+
+        let mut map = BTreeMap::new();
+        for i in 0..1500i32 {
+            map.insert(i, i * 2);
+        }
+        let map_bytes = crate::to_vec(&map).unwrap();
+        let decoded_map: BTreeMap<i32, i32> = crate::from_slice(map_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_map, map);
+
+        // Truncated huge length prefixes must fail cleanly with EOF without OOM.
+        let bad_arr = [0xdd, 0xff, 0xff, 0xff, 0xff];
+        let err = crate::from_slice::<Vec<u8>>(&bad_arr[..]).unwrap_err();
+        assert_eq!(err.classify(), Category::Eof);
+
+        let bad_map = [0xdf, 0xff, 0xff, 0xff, 0xff];
+        let err = crate::from_slice::<BTreeMap<u8, u8>>(&bad_map[..]).unwrap_err();
+        assert_eq!(err.classify(), Category::Eof);
+    }
 }
