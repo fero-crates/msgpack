@@ -1,0 +1,1257 @@
+//! Dynamically typed MessagePack DOM ([`Value`] and [`Integer`]), plus
+//! direct conversion helpers [`to_value`] and [`from_value`].
+
+use std::{
+    cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd},
+    convert::From,
+    fmt::{self, Display, Formatter},
+    hash::{Hash, Hasher},
+    io,
+    option::Option::{self, None, Some},
+    result::Result as StdResult,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+use serde::{
+    de::{
+        self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess,
+        SeqAccess, Unexpected, VariantAccess, Visitor,
+    },
+    ser::{
+        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
+    },
+};
+
+use crate::{
+    bytes::{ByteBuf, Bytes},
+    error::{Error, Result},
+    ext::{EXT_STRUCT_NAME, Ext, Timestamp},
+};
+
+/// An exact MessagePack integer, preserving the full range of both `i64` and `u64`.
+///
+/// Two `Integer` values compare equal if they represent the same mathematical
+/// integer regardless of internal sign representation.
+#[derive(Clone, Copy, Debug)]
+pub struct Integer {
+    neg: bool,
+    // When neg == false: holds u64 value.
+    // When neg == true: holds i64 bit pattern (guaranteed < 0).
+    bits: u64,
+}
+
+impl Integer {
+    /// Creates an `Integer` from a signed `i64`.
+    pub fn from_i64(v: i64) -> Integer {
+        if v < 0 {
+            Integer {
+                neg: true,
+                bits: v as u64,
+            }
+        } else {
+            Integer {
+                neg: false,
+                bits: v as u64,
+            }
+        }
+    }
+
+    /// Creates an `Integer` from an unsigned `u64`.
+    pub fn from_u64(v: u64) -> Integer {
+        Integer {
+            neg: false,
+            bits: v,
+        }
+    }
+
+    /// Returns whether the integer can be represented as an `i64`.
+    pub fn is_i64(&self) -> bool {
+        self.neg || self.bits <= i64::MAX as u64
+    }
+
+    /// Returns whether the integer can be represented as a `u64`.
+    pub fn is_u64(&self) -> bool {
+        !self.neg
+    }
+
+    /// Returns the value as `i64` if it fits.
+    pub fn as_i64(&self) -> Option<i64> {
+        if self.neg {
+            Some(self.bits as i64)
+        } else if self.bits <= i64::MAX as u64 {
+            Some(self.bits as i64)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the value as `u64` if it is non-negative.
+    pub fn as_u64(&self) -> Option<u64> {
+        if self.neg { None } else { Some(self.bits) }
+    }
+
+    /// Returns the value converted to `f64` (may lose precision for large 64-bit
+    /// integers).
+    pub fn as_f64(&self) -> f64 {
+        if self.neg {
+            (self.bits as i64) as f64
+        } else {
+            self.bits as f64
+        }
+    }
+}
+
+impl PartialEq for Integer {
+    fn eq(&self, other: &Integer) -> bool {
+        self.neg == other.neg && self.bits == other.bits
+    }
+}
+
+impl Eq for Integer {}
+
+impl PartialOrd for Integer {
+    fn partial_cmp(&self, other: &Integer) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Integer {
+    fn cmp(&self, other: &Integer) -> Ordering {
+        match (self.neg, other.neg) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (true, true) => (self.bits as i64).cmp(&(other.bits as i64)),
+            (false, false) => self.bits.cmp(&other.bits),
+        }
+    }
+}
+
+impl Hash for Integer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.neg.hash(state);
+        self.bits.hash(state);
+    }
+}
+
+impl Serialize for Integer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        if let Some(u) = self.as_u64() {
+            serializer.serialize_u64(u)
+        } else {
+            serializer.serialize_i64(self.as_i64().unwrap())
+        }
+    }
+}
+
+struct IntegerVisitor;
+
+impl<'de> Visitor<'de> for IntegerVisitor {
+    type Value = Integer;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a signed or unsigned 64-bit integer")
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> StdResult<Integer, E> {
+        Ok(Integer::from_i64(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> StdResult<Integer, E> {
+        Ok(Integer::from_u64(v))
+    }
+}
+
+impl<'de> Deserialize<'de> for Integer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Integer, D::Error> {
+        deserializer.deserialize_any(IntegerVisitor)
+    }
+}
+
+impl Display for Integer {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        if self.neg {
+            Display::fmt(&(self.bits as i64), f)
+        } else {
+            Display::fmt(&self.bits, f)
+        }
+    }
+}
+
+impl From<i8> for Integer {
+    fn from(v: i8) -> Integer {
+        Integer::from_i64(v as i64)
+    }
+}
+
+impl From<i16> for Integer {
+    fn from(v: i16) -> Integer {
+        Integer::from_i64(v as i64)
+    }
+}
+
+impl From<i32> for Integer {
+    fn from(v: i32) -> Integer {
+        Integer::from_i64(v as i64)
+    }
+}
+
+impl From<i64> for Integer {
+    fn from(v: i64) -> Integer {
+        Integer::from_i64(v)
+    }
+}
+
+impl From<u8> for Integer {
+    fn from(v: u8) -> Integer {
+        Integer::from_u64(v as u64)
+    }
+}
+
+impl From<u16> for Integer {
+    fn from(v: u16) -> Integer {
+        Integer::from_u64(v as u64)
+    }
+}
+
+impl From<u32> for Integer {
+    fn from(v: u32) -> Integer {
+        Integer::from_u64(v as u64)
+    }
+}
+
+impl From<u64> for Integer {
+    fn from(v: u64) -> Integer {
+        Integer::from_u64(v)
+    }
+}
+
+/// Any dynamically typed MessagePack value.
+///
+/// Unlike JSON, MessagePack maps allow keys of arbitrary types (integers,
+/// strings, binaries, arrays, etc.), so [`Value::Map`] stores ordered
+/// `(Value, Value)` pairs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    /// MessagePack `nil`.
+    Nil,
+    /// MessagePack boolean.
+    Bool(bool),
+    /// MessagePack signed or unsigned 64-bit integer.
+    Int(Integer),
+    /// IEEE 754 single-precision float.
+    F32(f32),
+    /// IEEE 754 double-precision float.
+    F64(f64),
+    /// UTF-8 string.
+    String(String),
+    /// Raw binary payload (`bin`).
+    Binary(Vec<u8>),
+    /// Sequence of values (`array`).
+    Array(Vec<Value>),
+    /// Ordered key-value pairs (`map`).
+    Map(Vec<(Value, Value)>),
+    /// Extension value (`ext`) with signed type tag and payload bytes.
+    Ext(i8, Vec<u8>),
+}
+
+impl Value {
+    /// Returns `true` if the value is [`Value::Nil`].
+    pub fn is_nil(&self) -> bool {
+        match self {
+            Value::Nil => true,
+            _ => false,
+        }
+    }
+
+    /// Returns the boolean value if this is [`Value::Bool`].
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns the integer as `i64` if this is [`Value::Int`] and fits in `i64`.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => i.as_i64(),
+            _ => None,
+        }
+    }
+
+    /// Returns the integer as `u64` if this is [`Value::Int`] and non-negative.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Int(i) => i.as_u64(),
+            _ => None,
+        }
+    }
+
+    /// Returns the value as `f64` if this is [`Value::F32`], [`Value::F64`], or [`Value::Int`].
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::F32(x) => Some(*x as f64),
+            Value::F64(x) => Some(*x),
+            Value::Int(i) => Some(i.as_f64()),
+            _ => None,
+        }
+    }
+
+    /// Returns the string slice if this is [`Value::String`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the byte slice if this is [`Value::Binary`].
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Value::Binary(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the element slice if this is [`Value::Array`].
+    pub fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns the key-value entries if this is [`Value::Map`].
+    pub fn as_map(&self) -> Option<&[(Value, Value)]> {
+        match self {
+            Value::Map(m) => Some(m.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns `(tag, data)` if this is [`Value::Ext`].
+    pub fn as_ext(&self) -> Option<(i8, &[u8])> {
+        match self {
+            Value::Ext(tag, data) => Some((*tag, data.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// Decodes a [`Timestamp`] if this is a valid timestamp [`Value::Ext`] (`tag == -1`).
+    pub fn as_timestamp(&self) -> Option<Timestamp> {
+        match self {
+            Value::Ext(tag, data) => Timestamp::from_ext_parts(*tag, data.as_slice()).ok(),
+            _ => None,
+        }
+    }
+
+    /// Looks up a string key in a [`Value::Map`], returning the first matching value.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        let entries = self.as_map()?;
+        for (k, v) in entries.iter() {
+            if let Value::String(ks) = k {
+                if ks.as_str() == key {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// Looks up an element by index in a [`Value::Array`].
+    pub fn get_index(&self, index: usize) -> Option<&Value> {
+        let arr = self.as_array()?;
+        arr.get(index)
+    }
+
+    /// Encodes this `Value` into a MessagePack byte vector.
+    pub fn to_vec(&self) -> Result<Vec<u8>> {
+        crate::ser::to_vec(self)
+    }
+
+    /// Encodes this `Value` into a writer.
+    pub fn to_writer<W: io::Write>(&self, writer: W) -> Result<()> {
+        crate::ser::to_writer(writer, self)
+    }
+
+    /// Decodes a `Value` from a MessagePack byte slice.
+    pub fn from_slice(bytes: &[u8]) -> Result<Value> {
+        crate::de::from_slice(bytes)
+    }
+
+    /// Decodes a `Value` from an `std::io::Read` stream.
+    pub fn from_reader<R: io::Read>(reader: R) -> Result<Value> {
+        crate::de::from_reader(reader)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Value {
+        Value::Bool(v)
+    }
+}
+
+impl From<i8> for Value {
+    fn from(v: i8) -> Value {
+        Value::Int(Integer::from_i64(v as i64))
+    }
+}
+
+impl From<i16> for Value {
+    fn from(v: i16) -> Value {
+        Value::Int(Integer::from_i64(v as i64))
+    }
+}
+
+impl From<i32> for Value {
+    fn from(v: i32) -> Value {
+        Value::Int(Integer::from_i64(v as i64))
+    }
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Value {
+        Value::Int(Integer::from_i64(v))
+    }
+}
+
+impl From<u8> for Value {
+    fn from(v: u8) -> Value {
+        Value::Int(Integer::from_u64(v as u64))
+    }
+}
+
+impl From<u16> for Value {
+    fn from(v: u16) -> Value {
+        Value::Int(Integer::from_u64(v as u64))
+    }
+}
+
+impl From<u32> for Value {
+    fn from(v: u32) -> Value {
+        Value::Int(Integer::from_u64(v as u64))
+    }
+}
+
+impl From<u64> for Value {
+    fn from(v: u64) -> Value {
+        Value::Int(Integer::from_u64(v))
+    }
+}
+
+impl From<Integer> for Value {
+    fn from(v: Integer) -> Value {
+        Value::Int(v)
+    }
+}
+
+impl From<ByteBuf> for Value {
+    fn from(v: ByteBuf) -> Value {
+        Value::Binary(v.into_vec())
+    }
+}
+
+impl From<f32> for Value {
+    fn from(v: f32) -> Value {
+        Value::F32(v)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(v: f64) -> Value {
+        Value::F64(v)
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Value {
+        Value::String(v)
+    }
+}
+
+impl<'a> From<&'a str> for Value {
+    fn from(v: &'a str) -> Value {
+        Value::String(v.to_string())
+    }
+}
+
+impl From<Vec<Value>> for Value {
+    fn from(v: Vec<Value>) -> Value {
+        Value::Array(v)
+    }
+}
+
+impl From<Ext> for Value {
+    fn from(e: Ext) -> Value {
+        let (tag, data) = e.into_parts();
+        Value::Ext(tag, data)
+    }
+}
+
+impl From<Timestamp> for Value {
+    fn from(ts: Timestamp) -> Value {
+        Value::from(ts.to_ext())
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        match self {
+            Value::Nil => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Int(i) => {
+                if let Some(u) = i.as_u64() {
+                    serializer.serialize_u64(u)
+                } else {
+                    serializer.serialize_i64(i.as_i64().unwrap())
+                }
+            }
+            Value::F32(x) => serializer.serialize_f32(*x),
+            Value::F64(x) => serializer.serialize_f64(*x),
+            Value::String(s) => serializer.serialize_str(s.as_str()),
+            Value::Binary(b) => serializer.serialize_bytes(b.as_slice()),
+            Value::Array(arr) => {
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for item in arr.iter() {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Value::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries.iter() {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+            Value::Ext(tag, data) => serializer
+                .serialize_newtype_struct(EXT_STRUCT_NAME, &(*tag, Bytes::new(data.as_slice()))),
+        }
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("any MessagePack value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> StdResult<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> StdResult<Value, E> {
+        Ok(Value::Int(Integer::from_i64(v)))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> StdResult<Value, E> {
+        Ok(Value::Int(Integer::from_u64(v)))
+    }
+
+    fn visit_f32<E: de::Error>(self, v: f32) -> StdResult<Value, E> {
+        Ok(Value::F32(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> StdResult<Value, E> {
+        Ok(Value::F64(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> StdResult<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> StdResult<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> StdResult<Value, E> {
+        Ok(Value::Binary(v.to_vec()))
+    }
+
+    fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> StdResult<Value, E> {
+        Ok(Value::Binary(v))
+    }
+
+    fn visit_none<E: de::Error>(self) -> StdResult<Value, E> {
+        Ok(Value::Nil)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> StdResult<Value, E> {
+        Ok(Value::Nil)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> StdResult<Value, D::Error> {
+        Value::deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> StdResult<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element::<Value>()? {
+            out.push(item);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> StdResult<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some((k, v)) = map.next_entry::<Value, Value>()? {
+            out.push((k, v));
+        }
+        Ok(Value::Map(out))
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> StdResult<Value, A::Error> {
+        let (variant_name, variant) = data.variant::<String>()?;
+        if variant_name.as_str() == EXT_STRUCT_NAME {
+            let (tag, bytes) = variant.newtype_variant::<(i8, ByteBuf)>()?;
+            return Ok(Value::Ext(tag, bytes.into_vec()));
+        }
+        Err(de::Error::custom(
+            format!(
+            "unexpected enum variant `{}` for msgpack::Value",
+            variant_name
+        ),
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Value, D::Error> {
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+// --- Direct Value <-> T conversions ------------------------------------------
+
+/// Converts any `serde::Serialize` value directly into a [`Value`] without
+/// encoding to bytes.
+pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
+    value.serialize(ValueSerializer)
+}
+
+/// Converts a [`Value`] directly into any `serde::DeserializeOwned` type
+/// without encoding to bytes.
+pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T> {
+    T::deserialize(ValueDeserializer(value))
+}
+
+struct ValueSerializer;
+
+struct ValueSeqSer {
+    items: Vec<Value>,
+}
+
+struct ValueVariantSeqSer {
+    variant: String,
+    items: Vec<Value>,
+}
+
+struct ValueMapSer {
+    entries: Vec<(Value, Value)>,
+    pending_key: Option<Value>,
+}
+
+struct ValueVariantMapSer {
+    variant: String,
+    entries: Vec<(Value, Value)>,
+}
+
+impl SerializeSeq for ValueSeqSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        Ok(Value::Array(self.items))
+    }
+}
+
+impl SerializeTuple for ValueSeqSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        Ok(Value::Array(self.items))
+    }
+}
+
+impl SerializeTupleStruct for ValueSeqSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        Ok(Value::Array(self.items))
+    }
+}
+
+impl SerializeTupleVariant for ValueVariantSeqSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        Ok(Value::Map(
+            vec![(
+            Value::String(self.variant),
+            Value::Array(self.items),
+        )],
+        ))
+    }
+}
+
+impl SerializeMap for ValueMapSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
+        self.pending_key = Some(key.serialize(ValueSerializer)?);
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        let Some(k) = self.pending_key.take() else {
+            return Err(ser::Error::custom(
+                "serialize_value called before serialize_key",
+            ));
+        };
+        let v = value.serialize(ValueSerializer)?;
+        self.entries.push((k, v));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        if self.pending_key.is_some() {
+            return Err(ser::Error::custom(
+                "serialize_key called without matching serialize_value",
+            ));
+        }
+        Ok(Value::Map(self.entries))
+    }
+}
+
+impl SerializeStruct for ValueMapSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        let v = value.serialize(ValueSerializer)?;
+        self.entries.push((Value::String(key.to_string()), v));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        if self.pending_key.is_some() {
+            return Err(ser::Error::custom(
+                "serialize_key called without matching serialize_value",
+            ));
+        }
+        Ok(Value::Map(self.entries))
+    }
+}
+
+impl SerializeStructVariant for ValueVariantMapSer {
+    type Ok = Value;
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        let v = value.serialize(ValueSerializer)?;
+        self.entries.push((Value::String(key.to_string()), v));
+        Ok(())
+    }
+
+    fn end(self) -> Result<Value> {
+        Ok(Value::Map(
+            vec![(
+            Value::String(self.variant),
+            Value::Map(self.entries),
+        )],
+        ))
+    }
+}
+
+impl Serializer for ValueSerializer {
+    type Ok = Value;
+    type Error = Error;
+    type SerializeSeq = ValueSeqSer;
+    type SerializeTuple = ValueSeqSer;
+    type SerializeTupleStruct = ValueSeqSer;
+    type SerializeTupleVariant = ValueVariantSeqSer;
+    type SerializeMap = ValueMapSer;
+    type SerializeStruct = ValueMapSer;
+    type SerializeStructVariant = ValueVariantMapSer;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_bool(self, v: bool) -> Result<Value> {
+        Ok(Value::Bool(v))
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Value> {
+        Ok(Value::Int(Integer::from_i64(v)))
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Value> {
+        Ok(Value::Int(Integer::from_u64(v)))
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Value> {
+        Ok(Value::F32(v))
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Value> {
+        Ok(Value::F64(v))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Value> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Value> {
+        Ok(Value::Binary(v.to_vec()))
+    }
+
+    fn serialize_none(self) -> Result<Value> {
+        Ok(Value::Nil)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value> {
+        value.serialize(ValueSerializer)
+    }
+
+    fn serialize_unit(self) -> Result<Value> {
+        Ok(Value::Nil)
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<Value> {
+        Ok(Value::Nil)
+    }
+
+    fn serialize_unit_variant(self, _name: &str, _idx: u32, variant: &str) -> Result<Value> {
+        Ok(Value::String(variant.to_string()))
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        name: &str,
+        value: &T,
+    ) -> Result<Value> {
+        let inner = value.serialize(ValueSerializer)?;
+        if name == EXT_STRUCT_NAME {
+            if let Value::Array(mut items) = inner {
+                if items.len() == 2 {
+                    let payload = items.pop().unwrap();
+                    let tag_val = items.pop().unwrap();
+                    if let (Some(t), Value::Binary(data)) = (tag_val.as_i64(), payload) {
+                        if t >= i8::MIN as i64 && t <= i8::MAX as i64 {
+                            return Ok(Value::Ext(t as i8, data));
+                        }
+                    }
+                }
+            }
+            return Err(Error::data("invalid ext value".to_string(), usize::MAX));
+        }
+        Ok(inner)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        _idx: u32,
+        variant: &str,
+        value: &T,
+    ) -> Result<Value> {
+        Ok(Value::Map(
+            vec![(
+            Value::String(variant.to_string()),
+            value.serialize(ValueSerializer)?,
+        )],
+        ))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<ValueSeqSer> {
+        Ok(ValueSeqSer { items: Vec::new() })
+    }
+
+    fn serialize_tuple(self, _len: usize) -> Result<ValueSeqSer> {
+        Ok(ValueSeqSer { items: Vec::new() })
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, _len: usize) -> Result<ValueSeqSer> {
+        Ok(ValueSeqSer { items: Vec::new() })
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        _idx: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<ValueVariantSeqSer> {
+        Ok(ValueVariantSeqSer {
+            variant: variant.to_string(),
+            items: Vec::new(),
+        })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<ValueMapSer> {
+        Ok(ValueMapSer {
+            entries: Vec::new(),
+            pending_key: None,
+        })
+    }
+
+    fn serialize_struct(self, _name: &str, _len: usize) -> Result<ValueMapSer> {
+        Ok(ValueMapSer {
+            entries: Vec::new(),
+            pending_key: None,
+        })
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        _idx: u32,
+        variant: &str,
+        _len: usize,
+    ) -> Result<ValueVariantMapSer> {
+        Ok(ValueVariantMapSer {
+            variant: variant.to_string(),
+            entries: Vec::new(),
+        })
+    }
+}
+
+struct ValueDeserializer(Value);
+
+struct ValueSeqDe<'a> {
+    items: Vec<Value>,
+    idx: &'a mut usize,
+}
+
+impl<'de, 'a> SeqAccess<'de> for ValueSeqDe<'a> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        if *self.idx >= self.items.len() {
+            return Ok(None);
+        }
+        let item = std::mem::replace(&mut self.items[*self.idx], Value::Nil);
+        *self.idx += 1;
+        Ok(Some(seed.deserialize(ValueDeserializer(item))?))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.items.len() - *self.idx)
+    }
+}
+
+struct ValueMapDe {
+    entries: Vec<(Value, Value)>,
+    idx: usize,
+    pending_val: Option<Value>,
+}
+
+impl<'de> MapAccess<'de> for ValueMapDe {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        if self.idx >= self.entries.len() {
+            return Ok(None);
+        }
+        let (k, v) = std::mem::replace(&mut self.entries[self.idx], (Value::Nil, Value::Nil));
+        self.idx += 1;
+        self.pending_val = Some(v);
+        Ok(Some(seed.deserialize(ValueDeserializer(k))?))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        let Some(v) = self.pending_val.take() else {
+            return Err(de::Error::custom("next_value called before next_key"));
+        };
+        seed.deserialize(ValueDeserializer(v))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.entries.len() - self.idx)
+    }
+}
+
+struct ValueEnumDe {
+    tag: Value,
+    payload: Option<Value>,
+}
+
+impl<'de> EnumAccess<'de> for ValueEnumDe {
+    type Error = Error;
+    type Variant = ValueVariantDe;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, ValueVariantDe)> {
+        let v = seed.deserialize(ValueDeserializer(self.tag))?;
+        Ok((v, ValueVariantDe(self.payload)))
+    }
+}
+
+struct ValueVariantDe(Option<Value>);
+
+impl<'de> VariantAccess<'de> for ValueVariantDe {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        match self.0 {
+            None | Some(Value::Nil) => Ok(()),
+            Some(_) => Err(de::Error::invalid_type(
+                Unexpected::Other("non-unit payload"),
+                &"unit variant",
+            )),
+        }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        match self.0 {
+            Some(v) => seed.deserialize(ValueDeserializer(v)),
+            None => Err(de::Error::invalid_type(
+                Unexpected::UnitVariant,
+                &"newtype variant",
+            )),
+        }
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Some(v) => ValueDeserializer(v).deserialize_seq(visitor),
+            None => Err(de::Error::invalid_type(Unexpected::UnitVariant, &visitor)),
+        }
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Some(v) => ValueDeserializer(v).deserialize_map(visitor),
+            None => Err(de::Error::invalid_type(Unexpected::UnitVariant, &visitor)),
+        }
+    }
+}
+
+impl<'de> Deserializer<'de> for ValueDeserializer {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Value::Nil => visitor.visit_unit(),
+            Value::Bool(b) => visitor.visit_bool(b),
+            Value::Int(i) => {
+                if let Some(u) = i.as_u64() {
+                    visitor.visit_u64(u)
+                } else {
+                    visitor.visit_i64(i.as_i64().unwrap())
+                }
+            }
+            Value::F32(x) => visitor.visit_f32(x),
+            Value::F64(x) => visitor.visit_f64(x),
+            Value::String(s) => visitor.visit_string(s),
+            Value::Binary(b) => visitor.visit_byte_buf(b),
+            Value::Array(items) => {
+                let total = items.len();
+                let mut idx = 0usize;
+                let val = visitor.visit_seq(ValueSeqDe {
+                    items,
+                    idx: &mut idx,
+                })?;
+                if idx < total {
+                    return Err(Error::data(
+                        format!(
+                            "expected sequence of {} elements, found {} extra unconsumed element(s)",
+                            idx,
+                            total - idx
+                        ),
+                        usize::MAX,
+                    ));
+                }
+                Ok(val)
+            }
+            Value::Map(entries) => visitor.visit_map(ValueMapDe {
+                entries,
+                idx: 0,
+                pending_val: None,
+            }),
+            Value::Ext(tag, data) => visitor.visit_enum(ValueEnumDe {
+                tag: Value::String(EXT_STRUCT_NAME.to_string()),
+                payload: Some(Value::Array(
+                    vec![
+                    Value::Int(Integer::from_i64(tag as i64)),
+                    Value::Binary(data),
+                ],
+                )),
+            }),
+        }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Value::Nil => Err(de::Error::invalid_type(Unexpected::Unit, &visitor)),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Value::Nil => Err(de::Error::invalid_type(Unexpected::Unit, &visitor)),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Value::Nil => visitor.visit_none(),
+            other => visitor.visit_some(ValueDeserializer(other)),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        visitor: V,
+    ) -> Result<V::Value> {
+        if name == EXT_STRUCT_NAME {
+            match self.0 {
+                Value::Ext(tag, data) => {
+                    return visitor.visit_newtype_struct(ValueDeserializer(Value::Array(
+                        vec![
+                            Value::Int(Integer::from_i64(tag as i64)),
+                            Value::Binary(data),
+                        ],
+                    )));
+                }
+                _ => {
+                    return Err(Error::data(
+                        "expected MessagePack ext value".to_string(),
+                        usize::MAX,
+                    ));
+                }
+            }
+        }
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _variants: &[&str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        match self.0 {
+            Value::String(s) => visitor.visit_enum(ValueEnumDe {
+                tag: Value::String(s),
+                payload: None,
+            }),
+            Value::Int(i) => visitor.visit_enum(ValueEnumDe {
+                tag: Value::Int(i),
+                payload: None,
+            }),
+            Value::Map(mut entries) => {
+                if entries.len() != 1 {
+                    return Err(de::Error::custom(
+                        format!("expected 1-entry map for enum, got {}", entries.len()),
+                    ));
+                }
+                let (k, v) = entries.pop().unwrap();
+                visitor.visit_enum(ValueEnumDe {
+                    tag: k,
+                    payload: Some(v),
+                })
+            }
+            Value::Array(mut items) => {
+                if items.len() != 2 {
+                    return Err(de::Error::custom(
+                        format!(
+                            "expected 2-element array for enum, got {} elements",
+                            items.len()
+                        ),
+                    ));
+                }
+                let v = items.pop().unwrap();
+                let k = items.pop().unwrap();
+                visitor.visit_enum(ValueEnumDe {
+                    tag: k,
+                    payload: Some(v),
+                })
+            }
+            _ => Err(de::Error::custom(
+                "expected string, integer, map, or 2-element array for enum",
+            )),
+        }
+    }
+}
+
+impl ValueDeserializer {
+    fn deserialize_int_strict<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            Value::F32(x) => Err(de::Error::invalid_type(
+                Unexpected::Float(x as f64),
+                &visitor,
+            )),
+            Value::F64(x) => Err(de::Error::invalid_type(Unexpected::Float(x), &visitor)),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+}

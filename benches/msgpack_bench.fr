@@ -1,0 +1,59 @@
+use std::bench::{Bencher, black_box};
+
+use msgpack::{ByteBuf, Value, from_slice, to_vec, to_vec_compact};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Item {
+    id: u64,
+    name: String,
+    active: bool,
+    score: f64,
+    tags: Vec<String>,
+    payload: ByteBuf,
+}
+
+fn sample_items() -> Vec<Item> {
+    let mut out = Vec::with_capacity(200);
+    for i in 0..200u64 {
+        out.push(Item {
+            id: i,
+            name: format!("item-{}", i),
+            active: (i & 1) == 0,
+            score: (i as f64) * 1.25,
+            tags: vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
+            payload: ByteBuf::from(vec![0u8, 1, 2, 3, 4, 5, 6, 7]),
+        });
+    }
+    out
+}
+
+#[bench]
+fn encode_named(b: &mut Bencher) {
+    let items = sample_items();
+    b.iter(|| to_vec(black_box(&items)).unwrap());
+}
+
+#[bench]
+fn encode_compact(b: &mut Bencher) {
+    let items = sample_items();
+    b.iter(|| to_vec_compact(black_box(&items)).unwrap());
+}
+
+#[bench]
+fn decode_named_typed(b: &mut Bencher) {
+    let data = to_vec(&sample_items()).unwrap();
+    b.iter(|| from_slice::<Vec<Item>>(black_box(data.as_slice())).unwrap());
+}
+
+#[bench]
+fn decode_compact_typed(b: &mut Bencher) {
+    let data = to_vec_compact(&sample_items()).unwrap();
+    b.iter(|| from_slice::<Vec<Item>>(black_box(data.as_slice())).unwrap());
+}
+
+#[bench]
+fn decode_value_dom(b: &mut Bencher) {
+    let data = to_vec(&sample_items()).unwrap();
+    b.iter(|| from_slice::<Value>(black_box(data.as_slice())).unwrap());
+}

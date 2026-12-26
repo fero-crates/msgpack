@@ -1,0 +1,1125 @@
+//! MessagePack `serde::Deserializer` implementation, streaming decoder, and
+//! top-level decoding helpers.
+
+use std::{
+    io,
+    iter::Iterator,
+    marker::PhantomData,
+    option::Option::{self, None, Some},
+    vec::Vec,
+};
+
+use serde::de::{
+    self, Deserialize, DeserializeOwned, DeserializeSeed, Deserializer as SerdeDeserializer,
+    EnumAccess, MapAccess, SeqAccess, Unexpected, VariantAccess, Visitor,
+};
+
+use crate::{
+    error::{Error, Result},
+    ext::EXT_STRUCT_NAME,
+    read::{self, IoRead, Read, Reference, SliceRead, StrReference},
+    wire::Marker,
+};
+
+const DEFAULT_MAX_DEPTH: usize = 128;
+
+/// Deserializes a value of type `T` from a MessagePack byte slice.
+///
+/// Strings (`&'a str`) and [`Bytes<'a>`](crate::Bytes) are borrowed directly
+/// from `bytes` with zero copying. Both named (map) and compact (array)
+/// struct encodings are accepted automatically.
+///
+/// # Errors
+///
+/// Fails if `bytes` is truncated, malformed, does not match `T`, exceeds the
+/// recursion limit, or contains trailing bytes after the value.
+///
+/// # Examples
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+/// struct Borrowed<'a> {
+///     name: &'a str,
+///     count: u32,
+/// }
+///
+/// let data = msgpack::to_vec(&Borrowed {
+///     name: "fero",
+///     count: 3,
+/// })
+/// .unwrap();
+/// let out: Borrowed = msgpack::from_slice(data.as_slice()).unwrap();
+/// assert_eq!(out, Borrowed { name: "fero", count: 3 });
+/// ```
+pub fn from_slice<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
+    let mut de = Deserializer::from_slice(bytes);
+    let value = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+/// Deserializes a value of type `T` from an `std::io::Read` stream.
+///
+/// Fails if any unread bytes remain after the decoded value; to read a
+/// sequence of MessagePack values from a stream, use [`Deserializer::into_iter`].
+pub fn from_reader<R: io::Read, T: DeserializeOwned>(reader: R) -> Result<T> {
+    let mut de = Deserializer::from_reader(reader);
+    let value = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+/// Decodes MessagePack values from a [`Read`] source.
+///
+/// `&mut Deserializer<R>` implements `serde::Deserializer<'de>`, allowing
+/// multiple values to be read sequentially from the same underlying stream.
+pub struct Deserializer<R> {
+    read: R,
+    scratch: Vec<u8>,
+    depth: usize,
+    max_depth: usize,
+}
+
+impl<'de> Deserializer<SliceRead<'de>> {
+    /// Creates a deserializer reading zero-copy from a byte slice.
+    pub fn from_slice(bytes: &'de [u8]) -> Deserializer<SliceRead<'de>> {
+        Deserializer::new(SliceRead::new(bytes))
+    }
+}
+
+impl<R: io::Read> Deserializer<IoRead<R>> {
+    /// Creates a deserializer streaming from an `std::io::Read`.
+    pub fn from_reader(reader: R) -> Deserializer<IoRead<R>> {
+        Deserializer::new(IoRead::new(reader))
+    }
+}
+
+impl<R> Deserializer<R> {
+    /// Creates a deserializer over any [`Read`] source with the default
+    /// maximum nesting depth (`128`).
+    pub fn new(read: R) -> Deserializer<R> {
+        Deserializer {
+            read,
+            scratch: Vec::new(),
+            depth: 0,
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
+
+    /// Configures the maximum allowed container nesting depth.
+    pub fn with_max_depth(mut self, max_depth: usize) -> Deserializer<R> {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.read
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.read
+    }
+
+    /// Consumes the deserializer and returns the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.read
+    }
+}
+
+impl<'de, R: Read<'de>> Deserializer<R> {
+    /// Verifies that no trailing bytes remain in the input.
+    pub fn end(&mut self) -> Result<()> {
+        if self.read.peek_byte()?.is_some() {
+            return Err(Error::syntax(
+                "trailing bytes after MessagePack value".to_string(),
+                self.read.position(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Converts this deserializer into a [`StreamDeserializer`] that yields
+    /// consecutive `T` values until EOF.
+    pub fn into_iter<T: Deserialize<'de>>(self) -> StreamDeserializer<'de, R, T> {
+        StreamDeserializer {
+            de: self,
+            failed: false,
+            marker: PhantomData,
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<()> {
+        if self.depth >= self.max_depth {
+            return Err(Error::syntax(
+                format!("maximum nesting depth {} exceeded", self.max_depth),
+                self.read.position(),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn read_marker(&mut self) -> Result<(Marker, usize)> {
+        let pos = self.read.position();
+        let b = self.read.next_byte()?;
+        Ok((Marker::from_u8(b), pos))
+    }
+
+    fn read_ext_parts(&mut self, marker: Marker, pos: usize) -> Result<(i8, Vec<u8>)> {
+        let len = match marker {
+            Marker::FixExt1 => 1usize,
+            Marker::FixExt2 => 2usize,
+            Marker::FixExt4 => 4usize,
+            Marker::FixExt8 => 8usize,
+            Marker::FixExt16 => 16usize,
+            Marker::Ext8 => self.read.next_byte()? as usize,
+            Marker::Ext16 => self.read.read_u16()? as usize,
+            Marker::Ext32 => self.read.read_u32()? as usize,
+            Marker::Reserved => {
+                return Err(Error::syntax(
+                    "encountered reserved marker 0xc1".to_string(),
+                    pos,
+                ));
+            }
+            _ => {
+                return Err(Error::data(
+                    format!("expected ext marker, got {:?}", marker),
+                    pos,
+                ));
+            }
+        };
+        let tag = self.read.next_byte()? as i8;
+        let mut buf = Vec::new();
+        let bytes = self.read.read_bytes(len, &mut buf)?;
+        let owned = match bytes {
+            Reference::Borrowed(s) => s.to_vec(),
+            Reference::Copied(_) => buf,
+        };
+        Ok((tag, owned))
+    }
+
+    fn skip_value(&mut self) -> Result<()> {
+        let (marker, pos) = self.read_marker()?;
+        match marker {
+            Marker::FixPos(_) | Marker::FixNeg(_) | Marker::Nil | Marker::False | Marker::True => {
+                Ok(())
+            }
+            Marker::Reserved => Err(Error::syntax(
+                "encountered reserved marker 0xc1".to_string(),
+                pos,
+            )),
+            Marker::U8 | Marker::I8 => self.read.skip_bytes(1),
+            Marker::U16 | Marker::I16 => self.read.skip_bytes(2),
+            Marker::U32 | Marker::I32 | Marker::F32 => self.read.skip_bytes(4),
+            Marker::U64 | Marker::I64 | Marker::F64 => self.read.skip_bytes(8),
+            Marker::FixStr(n) => self.read.skip_bytes(n as usize),
+            Marker::Str8 | Marker::Bin8 => {
+                let n = self.read.next_byte()? as usize;
+                self.read.skip_bytes(n)
+            }
+            Marker::Str16 | Marker::Bin16 => {
+                let n = self.read.read_u16()? as usize;
+                self.read.skip_bytes(n)
+            }
+            Marker::Str32 | Marker::Bin32 => {
+                let n = self.read.read_u32()? as usize;
+                self.read.skip_bytes(n)
+            }
+            Marker::FixExt1 => self.read.skip_bytes(2),
+            Marker::FixExt2 => self.read.skip_bytes(3),
+            Marker::FixExt4 => self.read.skip_bytes(5),
+            Marker::FixExt8 => self.read.skip_bytes(9),
+            Marker::FixExt16 => self.read.skip_bytes(17),
+            Marker::Ext8 => {
+                let n = self.read.next_byte()? as usize;
+                self.read.skip_bytes(1)?;
+                self.read.skip_bytes(n)
+            }
+            Marker::Ext16 => {
+                let n = self.read.read_u16()? as usize;
+                self.read.skip_bytes(1)?;
+                self.read.skip_bytes(n)
+            }
+            Marker::Ext32 => {
+                let n = self.read.read_u32()? as usize;
+                self.read.skip_bytes(1)?;
+                self.read.skip_bytes(n)
+            }
+            Marker::FixArray(n) => self.skip_seq(n as usize),
+            Marker::Array16 => {
+                let n = self.read.read_u16()? as usize;
+                self.skip_seq(n)
+            }
+            Marker::Array32 => {
+                let n = self.read.read_u32()? as usize;
+                self.skip_seq(n)
+            }
+            Marker::FixMap(n) => self.skip_map(n as usize),
+            Marker::Map16 => {
+                let n = self.read.read_u16()? as usize;
+                self.skip_map(n)
+            }
+            Marker::Map32 => {
+                let n = self.read.read_u32()? as usize;
+                self.skip_map(n)
+            }
+        }
+    }
+
+    fn skip_seq(&mut self, len: usize) -> Result<()> {
+        self.enter_depth()?;
+        for _ in 0..len {
+            if let Err(e) = self.skip_value() {
+                self.leave_depth();
+                return Err(e);
+            }
+        }
+        self.leave_depth();
+        Ok(())
+    }
+
+    fn skip_map(&mut self, len: usize) -> Result<()> {
+        self.enter_depth()?;
+        for _ in 0..len {
+            if let Err(e) = self.skip_value() {
+                self.leave_depth();
+                return Err(e);
+            }
+            if let Err(e) = self.skip_value() {
+                self.leave_depth();
+                return Err(e);
+            }
+        }
+        self.leave_depth();
+        Ok(())
+    }
+
+    fn visit_string_len<V: Visitor<'de>>(&mut self, len: usize, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        let res = match read::read_str(&mut self.read, len, &mut self.scratch)? {
+            StrReference::Borrowed(s) => visitor.visit_borrowed_str(s),
+            StrReference::Copied(s) => visitor.visit_str(s),
+        };
+        res.map_err(|e: Error| e.with_pos(pos))
+    }
+
+    fn visit_bin_len<V: Visitor<'de>>(&mut self, len: usize, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        let res = match self.read.read_bytes(len, &mut self.scratch)? {
+            Reference::Borrowed(b) => visitor.visit_borrowed_bytes(b),
+            Reference::Copied(b) => visitor.visit_bytes(b),
+        };
+        res.map_err(|e: Error| e.with_pos(pos))
+    }
+
+    fn visit_seq_len<V: Visitor<'de>>(&mut self, len: usize, visitor: V) -> Result<V::Value> {
+        self.enter_depth()?;
+        let mut remaining = len;
+        let res = visitor.visit_seq(MsgPackSeqAccess {
+            de: &mut *self,
+            remaining: &mut remaining,
+        });
+        self.leave_depth();
+        let val = res?;
+        if remaining > 0 {
+            return Err(Error::data(
+                format!(
+                    "expected sequence of {} elements, found {} extra unconsumed element(s)",
+                    len - remaining,
+                    remaining
+                ),
+                self.read.position(),
+            ));
+        }
+        Ok(val)
+    }
+
+    fn visit_map_len<V: Visitor<'de>>(&mut self, len: usize, visitor: V) -> Result<V::Value> {
+        self.enter_depth()?;
+        let mut remaining = len;
+        let mut pending_val = false;
+        let res = visitor.visit_map(MsgPackMapAccess {
+            de: &mut *self,
+            remaining: &mut remaining,
+            pending_val: &mut pending_val,
+        });
+        if res.is_ok() {
+            if pending_val {
+                if let Err(e) = self.skip_value() {
+                    self.leave_depth();
+                    return Err(e);
+                }
+            }
+            while remaining > 0 {
+                remaining -= 1;
+                if let Err(e) = self.skip_value() {
+                    self.leave_depth();
+                    return Err(e);
+                }
+                if let Err(e) = self.skip_value() {
+                    self.leave_depth();
+                    return Err(e);
+                }
+            }
+        }
+        self.leave_depth();
+        res
+    }
+
+    fn deserialize_int_strict<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        if let Some(peek) = self.read.peek_byte()? {
+            match Marker::from_u8(peek) {
+                Marker::F32 => {
+                    let _ = self.read.next_byte()?;
+                    let v = self.read.read_f32()?;
+                    return Err(de::Error::invalid_type(
+                        Unexpected::Float(v as f64),
+                        &visitor,
+                    ))
+                    .map_err(|e: Error| e.with_pos(pos));
+                }
+                Marker::F64 => {
+                    let _ = self.read.next_byte()?;
+                    let v = self.read.read_f64()?;
+                    return Err(de::Error::invalid_type(Unexpected::Float(v), &visitor))
+                        .map_err(|e: Error| e.with_pos(pos));
+                }
+                _ => {}
+            }
+        }
+        (&mut *self).deserialize_any(visitor)
+    }
+
+    fn deserialize_float_strict<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        if let Some(peek) = self.read.peek_byte()? {
+            if Marker::from_u8(peek) == Marker::Nil {
+                let _ = self.read.next_byte()?;
+                return Err(de::Error::invalid_type(Unexpected::Unit, &visitor))
+                    .map_err(|e: Error| e.with_pos(pos));
+            }
+        }
+        (&mut *self).deserialize_any(visitor)
+    }
+}
+
+/// Iterator that streams consecutive MessagePack values from a [`Deserializer`].
+///
+/// # Examples
+///
+/// ```
+/// use msgpack::{Deserializer, Serializer};
+/// use serde::Serialize;
+///
+/// let mut ser = Serializer::new(Vec::<u8>::new());
+/// 10i32.serialize(&mut ser).unwrap();
+/// 20i32.serialize(&mut ser).unwrap();
+/// 30i32.serialize(&mut ser).unwrap();
+/// let buf = ser.into_inner();
+///
+/// let mut out = Vec::new();
+/// for item in Deserializer::from_slice(buf.as_slice()).into_iter::<i32>() {
+///     out.push(item.unwrap());
+/// }
+/// assert_eq!(out, vec![10, 20, 30]);
+/// ```
+pub struct StreamDeserializer<'de, R, T> {
+    de: Deserializer<R>,
+    failed: bool,
+    marker: PhantomData<(&'de (), T)>,
+}
+
+impl<'de, R: Read<'de>, T: Deserialize<'de>> StreamDeserializer<'de, R, T> {
+    /// Returns the byte offset reached so far in the stream.
+    pub fn byte_offset(&self) -> usize {
+        self.de.read.position()
+    }
+
+    /// Returns a reference to the underlying reader.
+    pub fn get_ref(&self) -> &R {
+        &self.de.read
+    }
+
+    /// Returns a mutable reference to the underlying reader.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.de.read
+    }
+
+    /// Consumes the stream deserializer and returns the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.de.read
+    }
+}
+
+impl<'de, R: Read<'de>, T: Deserialize<'de>> Iterator for StreamDeserializer<'de, R, T> {
+    type Item = Result<T>;
+
+    fn next(&mut self) -> Option<Result<T>> {
+        if self.failed {
+            return None;
+        }
+        match self.de.read.peek_byte() {
+            Ok(None) => None,
+            Ok(Some(_)) => match T::deserialize(&mut self.de) {
+                Ok(v) => Some(Ok(v)),
+                Err(e) => {
+                    self.failed = true;
+                    Some(Err(e))
+                }
+            },
+            Err(e) => {
+                self.failed = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+struct MsgPackSeqAccess<'a, R> {
+    de: &'a mut Deserializer<R>,
+    remaining: &'a mut usize,
+}
+
+impl<'de, 'a, R: Read<'de>> SeqAccess<'de> for MsgPackSeqAccess<'a, R> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        if *self.remaining == 0 {
+            return Ok(None);
+        }
+        *self.remaining -= 1;
+        let val = seed.deserialize(&mut *self.de)?;
+        Ok(Some(val))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        // Avoid trusting untrusted huge length prefixes for pre-allocation.
+        Some((*self.remaining).min(1024))
+    }
+}
+
+struct MsgPackMapAccess<'a, R> {
+    de: &'a mut Deserializer<R>,
+    remaining: &'a mut usize,
+    pending_val: &'a mut bool,
+}
+
+impl<'de, 'a, R: Read<'de>> MapAccess<'de> for MsgPackMapAccess<'a, R> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        if *self.pending_val {
+            return Err(de::Error::custom("next_key called before next_value"));
+        }
+        if *self.remaining == 0 {
+            return Ok(None);
+        }
+        *self.remaining -= 1;
+        *self.pending_val = true;
+        let key = seed.deserialize(&mut *self.de)?;
+        Ok(Some(key))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        if !*self.pending_val {
+            return Err(de::Error::custom("next_value called before next_key"));
+        }
+        *self.pending_val = false;
+        seed.deserialize(&mut *self.de)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some((*self.remaining).min(1024))
+    }
+}
+
+// --- Enum access helpers -----------------------------------------------------
+
+struct UnitVariantAccess<'a, R> {
+    de: &'a mut Deserializer<R>,
+}
+
+impl<'de, 'a, R: Read<'de>> EnumAccess<'de> for UnitVariantAccess<'a, R> {
+    type Error = Error;
+    type Variant = UnitOnlyVariantAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, UnitOnlyVariantAccess)> {
+        let v = seed.deserialize(self.de)?;
+        Ok((v, UnitOnlyVariantAccess))
+    }
+}
+
+struct UnitOnlyVariantAccess;
+
+impl<'de> VariantAccess<'de> for UnitOnlyVariantAccess {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _seed: T) -> Result<T::Value> {
+        Err(de::Error::invalid_type(
+            Unexpected::UnitVariant,
+            &"newtype variant",
+        ))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value> {
+        Err(de::Error::invalid_type(Unexpected::UnitVariant, &visitor))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], visitor: V) -> Result<V::Value> {
+        Err(de::Error::invalid_type(Unexpected::UnitVariant, &visitor))
+    }
+}
+
+struct MapVariantAccess<'a, R> {
+    de: &'a mut Deserializer<R>,
+}
+
+impl<'de, 'a, R: Read<'de>> EnumAccess<'de> for MapVariantAccess<'a, R> {
+    type Error = Error;
+    type Variant = Self;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self)> {
+        let v = seed.deserialize(&mut *self.de)?;
+        Ok((v, self))
+    }
+}
+
+impl<'de, 'a, R: Read<'de>> VariantAccess<'de> for MapVariantAccess<'a, R> {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        let _ = <() as Deserialize>::deserialize(self.de)?;
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        seed.deserialize(self.de)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> {
+        self.de.deserialize_tuple(len, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, fields: &[&str], visitor: V) -> Result<V::Value> {
+        self.de.deserialize_struct("", fields, visitor)
+    }
+}
+
+// --- Ext deserialization bridge ---------------------------------------------
+
+struct ExtTupleDeserializer {
+    tag: i8,
+    data: Vec<u8>,
+}
+
+struct ExtTupleSeq {
+    tag: i8,
+    data: Option<Vec<u8>>,
+    step: u8,
+}
+
+struct I8Deserializer(i8);
+
+impl<'de> SerdeDeserializer<'de> for I8Deserializer {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_i8(self.0)
+    }
+}
+
+struct ByteBufDeserializer(Vec<u8>);
+
+impl<'de> SerdeDeserializer<'de> for ByteBufDeserializer {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_byte_buf(self.0)
+    }
+}
+
+impl<'de> SeqAccess<'de> for ExtTupleSeq {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        match self.step {
+            0 => {
+                self.step = 1;
+                Ok(Some(seed.deserialize(I8Deserializer(self.tag))?))
+            }
+            1 => {
+                self.step = 2;
+                let bytes = match self.data.take() {
+                    Some(b) => b,
+                    None => Vec::new(),
+                };
+                Ok(Some(seed.deserialize(ByteBufDeserializer(bytes))?))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+impl<'de> SerdeDeserializer<'de> for ExtTupleDeserializer {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_seq(ExtTupleSeq {
+            tag: self.tag,
+            data: Some(self.data),
+            step: 0,
+        })
+    }
+}
+
+struct StrKeyDeserializer(&'static str);
+
+impl<'de> SerdeDeserializer<'de> for StrKeyDeserializer {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_str(self.0)
+    }
+}
+
+struct ExtEnumAccess {
+    tag: i8,
+    data: Vec<u8>,
+}
+
+impl<'de> EnumAccess<'de> for ExtEnumAccess {
+    type Error = Error;
+    type Variant = ExtEnumAccess;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, ExtEnumAccess)> {
+        let v = seed.deserialize(StrKeyDeserializer(EXT_STRUCT_NAME))?;
+        Ok((v, self))
+    }
+}
+
+impl<'de> VariantAccess<'de> for ExtEnumAccess {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        Err(de::Error::invalid_type(
+            Unexpected::Other("MessagePack ext"),
+            &"unit variant",
+        ))
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        seed.deserialize(ExtTupleDeserializer {
+            tag: self.tag,
+            data: self.data,
+        })
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value> {
+        Err(de::Error::invalid_type(
+            Unexpected::Other("MessagePack ext"),
+            &visitor,
+        ))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], visitor: V) -> Result<V::Value> {
+        Err(de::Error::invalid_type(
+            Unexpected::Other("MessagePack ext"),
+            &visitor,
+        ))
+    }
+}
+
+// --- serde::Deserializer impl ------------------------------------------------
+
+impl<'de, 'a, R: Read<'de>> SerdeDeserializer<'de> for &'a mut Deserializer<R> {
+    type Error = Error;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let (marker, pos) = self.read_marker()?;
+        let res = match marker {
+            Marker::FixPos(v) => visitor.visit_u8(v),
+            Marker::FixNeg(v) => visitor.visit_i8(v),
+            Marker::Nil => visitor.visit_unit(),
+            Marker::Reserved => {
+                return Err(Error::syntax(
+                    "encountered reserved marker 0xc1".to_string(),
+                    pos,
+                ));
+            }
+            Marker::False => visitor.visit_bool(false),
+            Marker::True => visitor.visit_bool(true),
+            Marker::U8 => {
+                let v = self.read.next_byte()?;
+                visitor.visit_u8(v)
+            }
+            Marker::U16 => {
+                let v = self.read.read_u16()?;
+                visitor.visit_u16(v)
+            }
+            Marker::U32 => {
+                let v = self.read.read_u32()?;
+                visitor.visit_u32(v)
+            }
+            Marker::U64 => {
+                let v = self.read.read_u64()?;
+                visitor.visit_u64(v)
+            }
+            Marker::I8 => {
+                let v = self.read.next_byte()? as i8;
+                visitor.visit_i8(v)
+            }
+            Marker::I16 => {
+                let v = self.read.read_u16()? as i16;
+                visitor.visit_i16(v)
+            }
+            Marker::I32 => {
+                let v = self.read.read_u32()? as i32;
+                visitor.visit_i32(v)
+            }
+            Marker::I64 => {
+                let v = self.read.read_u64()? as i64;
+                visitor.visit_i64(v)
+            }
+            Marker::F32 => {
+                let v = self.read.read_f32()?;
+                visitor.visit_f32(v)
+            }
+            Marker::F64 => {
+                let v = self.read.read_f64()?;
+                visitor.visit_f64(v)
+            }
+            Marker::FixStr(n) => return self.visit_string_len(n as usize, visitor),
+            Marker::Str8 => {
+                let n = self.read.next_byte()? as usize;
+                return self.visit_string_len(n, visitor);
+            }
+            Marker::Str16 => {
+                let n = self.read.read_u16()? as usize;
+                return self.visit_string_len(n, visitor);
+            }
+            Marker::Str32 => {
+                let n = self.read.read_u32()? as usize;
+                return self.visit_string_len(n, visitor);
+            }
+            Marker::Bin8 => {
+                let n = self.read.next_byte()? as usize;
+                return self.visit_bin_len(n, visitor);
+            }
+            Marker::Bin16 => {
+                let n = self.read.read_u16()? as usize;
+                return self.visit_bin_len(n, visitor);
+            }
+            Marker::Bin32 => {
+                let n = self.read.read_u32()? as usize;
+                return self.visit_bin_len(n, visitor);
+            }
+            Marker::FixArray(n) => return self.visit_seq_len(n as usize, visitor),
+            Marker::Array16 => {
+                let n = self.read.read_u16()? as usize;
+                return self.visit_seq_len(n, visitor);
+            }
+            Marker::Array32 => {
+                let n = self.read.read_u32()? as usize;
+                return self.visit_seq_len(n, visitor);
+            }
+            Marker::FixMap(n) => return self.visit_map_len(n as usize, visitor),
+            Marker::Map16 => {
+                let n = self.read.read_u16()? as usize;
+                return self.visit_map_len(n, visitor);
+            }
+            Marker::Map32 => {
+                let n = self.read.read_u32()? as usize;
+                return self.visit_map_len(n, visitor);
+            }
+            Marker::FixExt1
+            | Marker::FixExt2
+            | Marker::FixExt4
+            | Marker::FixExt8
+            | Marker::FixExt16
+            | Marker::Ext8
+            | Marker::Ext16
+            | Marker::Ext32 => {
+                let (tag, data) = self.read_ext_parts(marker, pos)?;
+                visitor.visit_enum(ExtEnumAccess { tag, data })
+            }
+        };
+        res.map_err(|e: Error| e.with_pos(pos))
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_int_strict(visitor)
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_float_strict(visitor)
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_float_strict(visitor)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        if let Some(peek) = self.read.peek_byte()? {
+            match Marker::from_u8(peek) {
+                Marker::I8 => {
+                    let _ = self.read.next_byte()?;
+                    let v = self.read.next_byte()? as i8;
+                    if v >= 0 {
+                        return visitor
+                            .visit_u64(v as u64)
+                            .map_err(|e: Error| e.with_pos(pos));
+                    }
+                    return visitor.visit_i8(v).map_err(|e: Error| e.with_pos(pos));
+                }
+                Marker::I16 => {
+                    let _ = self.read.next_byte()?;
+                    let v = self.read.read_u16()? as i16;
+                    if v >= 0 {
+                        return visitor
+                            .visit_u64(v as u64)
+                            .map_err(|e: Error| e.with_pos(pos));
+                    }
+                    return visitor.visit_i16(v).map_err(|e: Error| e.with_pos(pos));
+                }
+                Marker::I32 => {
+                    let _ = self.read.next_byte()?;
+                    let v = self.read.read_u32()? as i32;
+                    if v >= 0 {
+                        return visitor
+                            .visit_u64(v as u64)
+                            .map_err(|e: Error| e.with_pos(pos));
+                    }
+                    return visitor.visit_i32(v).map_err(|e: Error| e.with_pos(pos));
+                }
+                Marker::I64 => {
+                    let _ = self.read.next_byte()?;
+                    let v = self.read.read_u64()? as i64;
+                    if v >= 0 {
+                        return visitor
+                            .visit_u64(v as u64)
+                            .map_err(|e: Error| e.with_pos(pos));
+                    }
+                    return visitor.visit_i64(v).map_err(|e: Error| e.with_pos(pos));
+                }
+                _ => {}
+            }
+        }
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        match self.read.peek_byte()? {
+            Some(0xc0) => {
+                let _ = self.read.next_byte()?;
+                visitor.visit_none().map_err(|e: Error| e.with_pos(pos))
+            }
+            Some(_) => visitor.visit_some(self),
+            None => Err(Error::eof(pos)),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &str,
+        visitor: V,
+    ) -> Result<V::Value> {
+        if name == EXT_STRUCT_NAME {
+            let (marker, pos) = self.read_marker()?;
+            let (tag, data) = self.read_ext_parts(marker, pos)?;
+            return visitor
+                .visit_newtype_struct(ExtTupleDeserializer { tag, data })
+                .map_err(|e: Error| e.with_pos(pos));
+        }
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &str,
+        _variants: &[&str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        let pos = self.read.position();
+        let Some(peek) = self.read.peek_byte()? else {
+            return Err(Error::eof(pos));
+        };
+        let marker = Marker::from_u8(peek);
+        match marker {
+            Marker::Reserved => Err(Error::syntax(
+                "encountered reserved marker 0xc1".to_string(),
+                pos,
+            )),
+            Marker::FixStr(_)
+            | Marker::Str8
+            | Marker::Str16
+            | Marker::Str32
+            | Marker::Bin8
+            | Marker::Bin16
+            | Marker::Bin32
+            | Marker::FixPos(_)
+            | Marker::FixNeg(_)
+            | Marker::U8
+            | Marker::U16
+            | Marker::U32
+            | Marker::U64
+            | Marker::I8
+            | Marker::I16
+            | Marker::I32
+            | Marker::I64 => visitor
+                .visit_enum(UnitVariantAccess { de: self })
+                .map_err(|e: Error| e.with_pos(pos)),
+            Marker::FixMap(n) => {
+                if n != 1 {
+                    return Err(Error::data(
+                        format!("expected 1-entry map for enum variant, got {} entries", n),
+                        pos,
+                    ));
+                }
+                let _ = self.read.next_byte()?;
+                self.enter_depth()?;
+                let res = visitor.visit_enum(MapVariantAccess { de: &mut *self });
+                self.leave_depth();
+                res.map_err(|e: Error| e.with_pos(pos))
+            }
+            Marker::Map16 => {
+                let _ = self.read.next_byte()?;
+                let n = self.read.read_u16()?;
+                if n != 1 {
+                    return Err(Error::data(
+                        format!("expected 1-entry map for enum variant, got {} entries", n),
+                        pos,
+                    ));
+                }
+                self.enter_depth()?;
+                let res = visitor.visit_enum(MapVariantAccess { de: &mut *self });
+                self.leave_depth();
+                res.map_err(|e: Error| e.with_pos(pos))
+            }
+            Marker::Map32 => {
+                let _ = self.read.next_byte()?;
+                let n = self.read.read_u32()?;
+                if n != 1 {
+                    return Err(Error::data(
+                        format!("expected 1-entry map for enum variant, got {} entries", n),
+                        pos,
+                    ));
+                }
+                self.enter_depth()?;
+                let res = visitor.visit_enum(MapVariantAccess { de: &mut *self });
+                self.leave_depth();
+                res.map_err(|e: Error| e.with_pos(pos))
+            }
+            Marker::FixArray(2) => {
+                // Also accept 2-element array [variant, payload] (rmp-serde style).
+                let _ = self.read.next_byte()?;
+                self.enter_depth()?;
+                let res = visitor.visit_enum(MapVariantAccess { de: &mut *self });
+                self.leave_depth();
+                res.map_err(|e: Error| e.with_pos(pos))
+            }
+            Marker::Array16 => {
+                let _ = self.read.next_byte()?;
+                let n = self.read.read_u16()?;
+                if n != 2 {
+                    return Err(Error::data(
+                        format!("expected 2-element array for enum variant, got {} elements", n),
+                        pos,
+                    ));
+                }
+                self.enter_depth()?;
+                let res = visitor.visit_enum(MapVariantAccess { de: &mut *self });
+                self.leave_depth();
+                res.map_err(|e: Error| e.with_pos(pos))
+            }
+            Marker::Array32 => {
+                let _ = self.read.next_byte()?;
+                let n = self.read.read_u32()?;
+                if n != 2 {
+                    return Err(Error::data(
+                        format!("expected 2-element array for enum variant, got {} elements", n),
+                        pos,
+                    ));
+                }
+                self.enter_depth()?;
+                let res = visitor.visit_enum(MapVariantAccess { de: &mut *self });
+                self.leave_depth();
+                res.map_err(|e: Error| e.with_pos(pos))
+            }
+            _ => Err(Error::data(
+                format!("unexpected marker {:?} for enum", marker),
+                pos,
+            )),
+        }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.skip_value()?;
+        visitor.visit_unit()
+    }
+}

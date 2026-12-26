@@ -1,0 +1,311 @@
+//! MessagePack extension (`Ext`) and standard Timestamp (`ext type = -1`) types.
+
+use std::{
+    fmt::{self, Formatter},
+    option::Option::Some,
+    result::Result::{self as StdResult, Err, Ok},
+    vec::Vec,
+};
+
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error as DeError, SeqAccess, Visitor},
+};
+
+use crate::{
+    bytes::{ByteBuf, Bytes},
+    error::{Error, Result},
+};
+
+/// Sentinel newtype struct name used by `serde` serializers/deserializers in
+/// this crate to pass native MessagePack extension values through the serde
+/// data model.
+pub(crate) const EXT_STRUCT_NAME: &str = "$msgpack::private::Ext";
+
+/// Standard MessagePack extension type code for timestamps (`-1`).
+pub const TIMESTAMP_EXT_TYPE: i8 = -1;
+
+/// A MessagePack extension value: a signed type tag (`-128..=127`) paired with
+/// an arbitrary byte payload.
+///
+/// Type tags `0..=127` are available for application-specific types; negative
+/// tags (`-128..=-1`) are reserved by the MessagePack specification (for
+/// example, `-1` is [`Timestamp`]).
+///
+/// # Examples
+///
+/// ```
+/// use msgpack::Ext;
+///
+/// let ext = Ext::new(42, vec![1, 2, 3, 4]);
+/// let encoded = msgpack::to_vec(&ext).unwrap();
+/// // fixext4 (0xd6), tag 42, 4 payload bytes
+/// assert_eq!(encoded, vec![0xd6, 42, 1, 2, 3, 4]);
+/// let decoded: Ext = msgpack::from_slice(encoded.as_slice()).unwrap();
+/// assert_eq!(decoded, ext);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ext {
+    tag: i8,
+    data: Vec<u8>,
+}
+
+impl Ext {
+    /// Creates a new extension value with the given type tag and payload.
+    pub fn new(tag: i8, data: Vec<u8>) -> Ext {
+        Ext { tag, data }
+    }
+
+    /// Returns the extension type tag.
+    pub fn tag(&self) -> i8 {
+        self.tag
+    }
+
+    /// Returns the extension payload bytes.
+    pub fn data(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    /// Consumes the extension and returns `(tag, data)`.
+    pub fn into_parts(self) -> (i8, Vec<u8>) {
+        (self.tag, self.data)
+    }
+}
+
+impl Serialize for Ext {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        serializer.serialize_newtype_struct(
+            EXT_STRUCT_NAME,
+            &(self.tag, Bytes::new(self.data.as_slice())),
+        )
+    }
+}
+
+struct ExtInnerVisitor;
+
+impl<'de> Visitor<'de> for ExtInnerVisitor {
+    type Value = Ext;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a MessagePack ext (tag, bytes)")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> StdResult<Ext, A::Error> {
+        let Some(tag) = seq.next_element::<i8>()? else {
+            return Err(<A::Error as DeError>::invalid_length(0, &self));
+        };
+        let Some(buf) = seq.next_element::<ByteBuf>()? else {
+            return Err(<A::Error as DeError>::invalid_length(1, &self));
+        };
+        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+            return Err(<A::Error as DeError>::invalid_length(3, &self));
+        }
+        Ok(Ext {
+            tag,
+            data: buf.into_vec(),
+        })
+    }
+}
+
+struct ExtNewtypeVisitor;
+
+impl<'de> Visitor<'de> for ExtNewtypeVisitor {
+    type Value = Ext;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a MessagePack ext value")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> StdResult<Ext, D::Error> {
+        deserializer.deserialize_tuple(2, ExtInnerVisitor)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> StdResult<Ext, A::Error> {
+        ExtInnerVisitor.visit_seq(seq)
+    }
+}
+
+impl<'de> Deserialize<'de> for Ext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Ext, D::Error> {
+        deserializer.deserialize_newtype_struct(EXT_STRUCT_NAME, ExtNewtypeVisitor)
+    }
+}
+
+const NANOS_PER_SEC: u32 = 1_000_000_000;
+const TIMESTAMP64_MAX_SECS: i64 = (1i64 << 34) - 1;
+
+/// A MessagePack standard Timestamp (`ext type = -1`).
+///
+/// Represents an instant as signed seconds since the Unix epoch
+/// (`1970-01-01T00:00:00Z`) plus a sub-second nanosecond offset in
+/// `0..1_000_000_000`.
+///
+/// Serialization automatically selects the most compact canonical MessagePack
+/// timestamp format:
+/// - **timestamp 32** (`fixext4`, 6 bytes total) when `seconds` is in `0..=u32::MAX` and
+///   `nanoseconds == 0`;
+/// - **timestamp 64** (`fixext8`, 10 bytes total) when `seconds` is in `0..=(2^34 - 1)`;
+/// - **timestamp 96** (`ext8`, 15 bytes total) for all other instants.
+///
+/// # Examples
+///
+/// ```
+/// use msgpack::Timestamp;
+///
+/// let ts = Timestamp::new(1_700_000_000, 123_456_789).unwrap();
+/// let encoded = msgpack::to_vec(&ts).unwrap();
+/// assert_eq!(encoded.len(), 10); // fixext8
+/// let decoded: Timestamp = msgpack::from_slice(encoded.as_slice()).unwrap();
+/// assert_eq!(decoded, ts);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp {
+    seconds: i64,
+    nanoseconds: u32,
+}
+
+impl Timestamp {
+    /// Creates a new `Timestamp`, returning an error if `nanoseconds >= 1_000_000_000`.
+    pub fn new(seconds: i64, nanoseconds: u32) -> Result<Timestamp> {
+        if nanoseconds >= NANOS_PER_SEC {
+            return Err(Error::data(
+                format!("timestamp nanoseconds {} out of range (must be < 1_000_000_000)", nanoseconds),
+                usize::MAX,
+            ));
+        }
+        Ok(Timestamp {
+            seconds,
+            nanoseconds,
+        })
+    }
+
+    /// Creates a `Timestamp` with whole Unix seconds and zero nanoseconds.
+    pub fn from_unix_secs(seconds: i64) -> Timestamp {
+        Timestamp {
+            seconds,
+            nanoseconds: 0,
+        }
+    }
+
+    /// Returns the signed seconds since the Unix epoch.
+    pub fn seconds(&self) -> i64 {
+        self.seconds
+    }
+
+    /// Returns the sub-second nanoseconds (`0..1_000_000_000`).
+    pub fn nanoseconds(&self) -> u32 {
+        self.nanoseconds
+    }
+
+    /// Encodes this timestamp into its canonical MessagePack [`Ext`] (`tag = -1`).
+    pub fn to_ext(&self) -> Ext {
+        if self.seconds >= 0 && self.seconds <= u32::MAX as i64 && self.nanoseconds == 0 {
+            let mut data = Vec::with_capacity(4);
+            data.extend_from_slice(&(self.seconds as u32).to_be_bytes());
+            Ext::new(TIMESTAMP_EXT_TYPE, data)
+        } else if self.seconds >= 0 && self.seconds <= TIMESTAMP64_MAX_SECS {
+            let packed = ((self.nanoseconds as u64) << 34) | (self.seconds as u64);
+            let mut data = Vec::with_capacity(8);
+            data.extend_from_slice(&packed.to_be_bytes());
+            Ext::new(TIMESTAMP_EXT_TYPE, data)
+        } else {
+            let mut data = Vec::with_capacity(12);
+            data.extend_from_slice(&self.nanoseconds.to_be_bytes());
+            data.extend_from_slice(&self.seconds.to_be_bytes());
+            Ext::new(TIMESTAMP_EXT_TYPE, data)
+        }
+    }
+
+    /// Decodes a `Timestamp` from a MessagePack extension tag and payload.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `tag != -1`, if `data.len()` is not 4, 8, or 12, or if the
+    /// decoded nanoseconds exceed `999_999_999`.
+    pub fn from_ext_parts(tag: i8, data: &[u8]) -> Result<Timestamp> {
+        if tag != TIMESTAMP_EXT_TYPE {
+            return Err(Error::data(
+                format!("expected timestamp ext type -1, got {}", tag),
+                usize::MAX,
+            ));
+        }
+        match data.len() {
+            4 => {
+                let secs = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as i64;
+                Ok(Timestamp {
+                    seconds: secs,
+                    nanoseconds: 0,
+                })
+            }
+            8 => {
+                let packed = u64::from_be_bytes([
+                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+                ]);
+                let nanos = (packed >> 34) as u32;
+                let secs = (packed & 0x0000_0003_ffff_ffffu64) as i64;
+                Timestamp::new(secs, nanos)
+            }
+            12 => {
+                let nanos = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                let secs = i64::from_be_bytes([
+                    data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
+                ]);
+                Timestamp::new(secs, nanos)
+            }
+            n => Err(Error::syntax(
+                format!("invalid timestamp payload length {} (expected 4, 8, or 12)", n),
+                usize::MAX,
+            )),
+        }
+    }
+
+    /// Decodes a `Timestamp` from an [`Ext`].
+    pub fn from_ext(ext: &Ext) -> Result<Timestamp> {
+        Timestamp::from_ext_parts(ext.tag(), ext.data())
+    }
+
+    /// Converts this timestamp into a `chrono::DateTime<chrono::Utc>`.
+    ///
+    /// Returns `None` if the timestamp is outside `chrono`'s representable
+    /// range.
+    #[cfg(feature = "chrono")]
+    pub fn to_datetime_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::from_timestamp(self.seconds, self.nanoseconds)
+    }
+
+    /// Creates a `Timestamp` from a `chrono::DateTime<chrono::Utc>`.
+    ///
+    /// Leap-second nanoseconds (`>= 1_000_000_000`) are clamped to `999_999_999`
+    /// to preserve the MessagePack Timestamp invariant.
+    #[cfg(feature = "chrono")]
+    pub fn from_datetime_utc(dt: chrono::DateTime<chrono::Utc>) -> Timestamp {
+        Timestamp {
+            seconds: dt.timestamp(),
+            nanoseconds: dt.timestamp_subsec_nanos().min(NANOS_PER_SEC - 1),
+        }
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl std::convert::From<chrono::DateTime<chrono::Utc>> for Timestamp {
+    fn from(dt: chrono::DateTime<chrono::Utc>) -> Timestamp {
+        Timestamp::from_datetime_utc(dt)
+    }
+}
+
+impl Serialize for Timestamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> StdResult<S::Ok, S::Error> {
+        self.to_ext().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> StdResult<Timestamp, D::Error> {
+        let ext = Ext::deserialize(deserializer)?;
+        Timestamp::from_ext(&ext)
+            .map_err(|e| <D::Error as DeError>::custom(e.message_without_prefix()))
+    }
+}

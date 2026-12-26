@@ -1,0 +1,861 @@
+//! MessagePack `serde::Serializer` implementation and top-level encoding helpers.
+
+use std::{
+    io,
+    option::Option::{self, None, Some},
+    vec::Vec,
+};
+
+use serde::ser::{
+    self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+    SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer as SerdeSerializer,
+};
+
+use crate::{
+    error::{Error, Result},
+    ext::EXT_STRUCT_NAME,
+    wire,
+};
+
+// Flush threshold for streaming writes into io::Write.
+const SPILL: usize = 32768;
+
+/// Serializes `value` into a MessagePack byte vector using **named** (map)
+/// encoding for structs.
+///
+/// Structs are encoded as MessagePack maps (`{field_name: value}`), which
+/// supports schema evolution (`#[serde(default)]`, `#[serde(skip_serializing_if)]`,
+/// unknown field skipping) and interoperates naturally with dynamically typed
+/// languages. Use [`to_vec_compact`] to encode structs as positional arrays
+/// instead.
+///
+/// # Examples
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+/// }
+///
+/// let bytes = msgpack::to_vec(&Point { x: 1, y: 2 }).unwrap();
+/// let decoded: Point = msgpack::from_slice(bytes.as_slice()).unwrap();
+/// assert_eq!(decoded, Point { x: 1, y: 2 });
+/// ```
+pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    to_buf(value, true)
+}
+
+/// Serializes `value` into a MessagePack byte vector with structs encoded as
+/// maps (alias for [`to_vec`]).
+pub fn to_vec_named<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    to_buf(value, true)
+}
+
+/// Serializes `value` into a MessagePack byte vector with structs encoded
+/// compactly as positional arrays (`[field0, field1, ...]`).
+///
+/// [`from_slice`](crate::from_slice) and [`from_reader`](crate::from_reader)
+/// automatically accept both named and compact struct encodings.
+///
+/// # Examples
+///
+/// ```
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+/// }
+///
+/// let bytes = msgpack::to_vec_compact(&Point { x: 1, y: 2 }).unwrap();
+/// assert_eq!(bytes, vec![0x92, 0x01, 0x02]); // fixarray(2), 1, 2
+/// let decoded: Point = msgpack::from_slice(bytes.as_slice()).unwrap();
+/// assert_eq!(decoded, Point { x: 1, y: 2 });
+/// ```
+pub fn to_vec_compact<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    to_buf(value, false)
+}
+
+/// Serializes `value` into `writer` using named (map) struct encoding.
+pub fn to_writer<W: io::Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Result<()> {
+    let mut ser = Serializer::new(writer);
+    value.serialize(&mut ser)
+}
+
+/// Serializes `value` into `writer` using named (map) struct encoding (alias
+/// for [`to_writer`]).
+pub fn to_writer_named<W: io::Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Result<()> {
+    let mut ser = Serializer::named(writer);
+    value.serialize(&mut ser)
+}
+
+/// Serializes `value` into `writer` using compact (array) struct encoding.
+pub fn to_writer_compact<W: io::Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Result<()> {
+    let mut ser = Serializer::compact(writer);
+    value.serialize(&mut ser)
+}
+
+fn to_buf<T: Serialize + ?Sized>(value: &T, named: bool) -> Result<Vec<u8>> {
+    let mut ser = Serializer {
+        writer: io::sink(),
+        out: Vec::with_capacity(128),
+        named,
+        depth: 0,
+        keep: true,
+    };
+    value.serialize(&mut ser)?;
+    Ok(ser.out)
+}
+
+/// Writes values as MessagePack bytes into any `std::io::Write`.
+///
+/// `&mut Serializer<W>` implements `serde::Serializer`, so multiple values can
+/// be written sequentially into the same stream and read back with
+/// [`StreamDeserializer`](crate::StreamDeserializer).
+pub struct Serializer<W> {
+    writer: W,
+    out: Vec<u8>,
+    named: bool,
+    depth: usize,
+    keep: bool,
+}
+
+impl<W: io::Write> Serializer<W> {
+    /// Creates a serializer using named (map) encoding for structs.
+    pub fn new(writer: W) -> Serializer<W> {
+        Serializer::named(writer)
+    }
+
+    /// Creates a serializer using named (map) encoding for structs.
+    pub fn named(writer: W) -> Serializer<W> {
+        Serializer {
+            writer,
+            out: Vec::with_capacity(128),
+            named: true,
+            depth: 0,
+            keep: false,
+        }
+    }
+
+    /// Creates a serializer using compact (array) encoding for structs.
+    pub fn compact(writer: W) -> Serializer<W> {
+        Serializer {
+            writer,
+            out: Vec::with_capacity(128),
+            named: false,
+            depth: 0,
+            keep: false,
+        }
+    }
+
+    /// Returns a reference to the underlying writer.
+    pub fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    /// Returns a mutable reference to the underlying writer.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// Consumes the serializer and returns the underlying writer.
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
+
+    fn flush_buf(&mut self) -> Result<()> {
+        if self.keep || self.out.is_empty() {
+            return Ok(());
+        }
+        let r = self.writer.write_all(self.out.as_slice());
+        self.out.clear();
+        match r {
+            Ok(()) => Ok(()),
+            Err(e) => Err(Error::io(e)),
+        }
+    }
+
+    fn maybe_spill(&mut self) -> Result<()> {
+        if self.out.len() >= SPILL {
+            return self.flush_buf();
+        }
+        Ok(())
+    }
+
+    fn finish_value(&mut self) -> Result<()> {
+        if self.depth == 0 {
+            return self.flush_buf();
+        }
+        Ok(())
+    }
+}
+
+/// Serializer state for sequences, tuples, maps, structs, and variants.
+pub struct Compound<'a, W> {
+    ser: &'a mut Serializer<W>,
+    // When the length is unknown ahead of time (e.g. serialize_seq(None)),
+    // elements are buffered here and prefixed with the header on `end()`.
+    buffered: Option<BufferedCompound>,
+    finished: bool,
+}
+
+impl<'a, W> std::ops::Drop for Compound<'a, W> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.ser.depth -= 1;
+        }
+    }
+}
+
+struct BufferedCompound {
+    is_map: bool,
+    count: usize,
+    buf: Vec<u8>,
+}
+
+impl<'a, W: io::Write> Compound<'a, W> {
+    fn known(ser: &'a mut Serializer<W>) -> Compound<'a, W> {
+        ser.depth += 1;
+        Compound {
+            ser,
+            buffered: None,
+            finished: false,
+        }
+    }
+
+    fn unknown(ser: &'a mut Serializer<W>, is_map: bool) -> Compound<'a, W> {
+        ser.depth += 1;
+        Compound {
+            ser,
+            buffered: Some(BufferedCompound {
+                is_map,
+                count: 0,
+                buf: Vec::new(),
+            }),
+            finished: false,
+        }
+    }
+
+    fn serialize_item<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        match &mut self.buffered {
+            Some(b) => {
+                let mut inner = Serializer {
+                    writer: io::sink(),
+                    out: std::mem::take(&mut b.buf),
+                    named: self.ser.named,
+                    depth: self.ser.depth,
+                    keep: true,
+                };
+                let res = value.serialize(&mut inner);
+                b.buf = inner.out;
+                res
+            }
+            None => {
+                self.ser.maybe_spill()?;
+                value.serialize(&mut *self.ser)
+            }
+        }
+    }
+
+    fn end_compound(mut self) -> Result<()> {
+        if let Some(b) = self.buffered.take() {
+            if b.is_map {
+                wire::write_map_len(&mut self.ser.out, b.count)?;
+            } else {
+                wire::write_array_len(&mut self.ser.out, b.count)?;
+            }
+            self.ser.out.extend_from_slice(b.buf.as_slice());
+        }
+        self.finished = true;
+        self.ser.depth -= 1;
+        self.ser.finish_value()
+    }
+}
+
+impl<'a, W: io::Write> SerializeSeq for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        if let Some(b) = &mut self.buffered {
+            b.count += 1;
+        }
+        self.serialize_item(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerializeTuple for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.serialize_item(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerializeTupleStruct for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.serialize_item(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerializeTupleVariant for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.serialize_item(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerializeMap for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
+        if let Some(b) = &mut self.buffered {
+            b.count += 1;
+        }
+        self.serialize_item(key)
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        self.serialize_item(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerializeStruct for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.ser.maybe_spill()?;
+        if self.ser.named {
+            wire::write_str(&mut self.ser.out, key)?;
+        }
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerializeStructVariant for Compound<'a, W> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        self.ser.maybe_spill()?;
+        if self.ser.named {
+            wire::write_str(&mut self.ser.out, key)?;
+        }
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<()> {
+        self.end_compound()
+    }
+}
+
+impl<'a, W: io::Write> SerdeSerializer for &'a mut Serializer<W> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Compound<'a, W>;
+    type SerializeTuple = Compound<'a, W>;
+    type SerializeTupleStruct = Compound<'a, W>;
+    type SerializeTupleVariant = Compound<'a, W>;
+    type SerializeMap = Compound<'a, W>;
+    type SerializeStruct = Compound<'a, W>;
+    type SerializeStructVariant = Compound<'a, W>;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        wire::write_bool(&mut self.out, v);
+        self.finish_value()
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<()> {
+        wire::write_sint(&mut self.out, v as i64);
+        self.finish_value()
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<()> {
+        wire::write_sint(&mut self.out, v as i64);
+        self.finish_value()
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<()> {
+        wire::write_sint(&mut self.out, v as i64);
+        self.finish_value()
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        wire::write_sint(&mut self.out, v);
+        self.finish_value()
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<()> {
+        wire::write_uint(&mut self.out, v as u64);
+        self.finish_value()
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<()> {
+        wire::write_uint(&mut self.out, v as u64);
+        self.finish_value()
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<()> {
+        wire::write_uint(&mut self.out, v as u64);
+        self.finish_value()
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        wire::write_uint(&mut self.out, v);
+        self.finish_value()
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<()> {
+        wire::write_f32(&mut self.out, v);
+        self.finish_value()
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<()> {
+        wire::write_f64(&mut self.out, v);
+        self.finish_value()
+    }
+
+    fn serialize_str(self, v: &str) -> Result<()> {
+        wire::write_str(&mut self.out, v)?;
+        self.finish_value()
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
+        wire::write_bin(&mut self.out, v)?;
+        self.finish_value()
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        wire::write_nil(&mut self.out);
+        self.finish_value()
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<()> {
+        wire::write_nil(&mut self.out);
+        self.finish_value()
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
+        wire::write_nil(&mut self.out);
+        self.finish_value()
+    }
+
+    fn serialize_unit_variant(self, _name: &str, variant_index: u32, variant: &str) -> Result<()> {
+        if self.named {
+            wire::write_str(&mut self.out, variant)?;
+        } else {
+            wire::write_uint(&mut self.out, variant_index as u64);
+        }
+        self.finish_value()
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, name: &str, value: &T) -> Result<()> {
+        if name == EXT_STRUCT_NAME {
+            let mut ext_ser = ExtCaptureSerializer {
+                tag: None,
+                data: None,
+            };
+            value.serialize(&mut ext_ser)?;
+            let Some(tag) = ext_ser.tag else {
+                return Err(Error::data("missing ext tag".to_string(), usize::MAX));
+            };
+            let Some(data) = ext_ser.data else {
+                return Err(Error::data("missing ext payload".to_string(), usize::MAX));
+            };
+            wire::write_ext(&mut self.out, tag, data.as_slice())?;
+            return self.finish_value();
+        }
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _name: &str,
+        variant_index: u32,
+        variant: &str,
+        value: &T,
+    ) -> Result<()> {
+        wire::write_map_len(&mut self.out, 1)?;
+        if self.named {
+            wire::write_str(&mut self.out, variant)?;
+        } else {
+            wire::write_uint(&mut self.out, variant_index as u64);
+        }
+        self.depth += 1;
+        let r = value.serialize(&mut *self);
+        self.depth -= 1;
+        r?;
+        self.finish_value()
+    }
+
+    fn serialize_seq(self, len: Option<usize>) -> Result<Compound<'a, W>> {
+        match len {
+            Some(n) => {
+                wire::write_array_len(&mut self.out, n)?;
+                Ok(Compound::known(self))
+            }
+            None => Ok(Compound::unknown(self, false)),
+        }
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Compound<'a, W>> {
+        wire::write_array_len(&mut self.out, len)?;
+        Ok(Compound::known(self))
+    }
+
+    fn serialize_tuple_struct(self, _name: &str, len: usize) -> Result<Compound<'a, W>> {
+        wire::write_array_len(&mut self.out, len)?;
+        Ok(Compound::known(self))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &str,
+        variant_index: u32,
+        variant: &str,
+        len: usize,
+    ) -> Result<Compound<'a, W>> {
+        wire::write_map_len(&mut self.out, 1)?;
+        if self.named {
+            wire::write_str(&mut self.out, variant)?;
+        } else {
+            wire::write_uint(&mut self.out, variant_index as u64);
+        }
+        wire::write_array_len(&mut self.out, len)?;
+        Ok(Compound::known(self))
+    }
+
+    fn serialize_map(self, len: Option<usize>) -> Result<Compound<'a, W>> {
+        match len {
+            Some(n) => {
+                wire::write_map_len(&mut self.out, n)?;
+                Ok(Compound::known(self))
+            }
+            None => Ok(Compound::unknown(self, true)),
+        }
+    }
+
+    fn serialize_struct(self, _name: &str, len: usize) -> Result<Compound<'a, W>> {
+        if self.named {
+            wire::write_map_len(&mut self.out, len)?;
+        } else {
+            wire::write_array_len(&mut self.out, len)?;
+        }
+        Ok(Compound::known(self))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &str,
+        variant_index: u32,
+        variant: &str,
+        len: usize,
+    ) -> Result<Compound<'a, W>> {
+        wire::write_map_len(&mut self.out, 1)?;
+        if self.named {
+            wire::write_str(&mut self.out, variant)?;
+        } else {
+            wire::write_uint(&mut self.out, variant_index as u64);
+        }
+        if self.named {
+            wire::write_map_len(&mut self.out, len)?;
+        } else {
+            wire::write_array_len(&mut self.out, len)?;
+        }
+        Ok(Compound::known(self))
+    }
+}
+
+// --- Internal helper to capture (i8, &[u8]) from Ext::serialize --------------
+
+struct ExtCaptureSerializer {
+    tag: Option<i8>,
+    data: Option<Vec<u8>>,
+}
+
+struct ExtCaptureTuple<'a> {
+    cap: &'a mut ExtCaptureSerializer,
+}
+
+impl<'a> SerializeTuple for ExtCaptureTuple<'a> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
+        value.serialize(&mut *self.cap)
+    }
+
+    fn end(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct ImpossibleCompound;
+
+impl SerializeSeq for ImpossibleCompound {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn end(self) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+}
+
+impl SerializeTupleStruct for ImpossibleCompound {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn end(self) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+}
+
+impl SerializeTupleVariant for ImpossibleCompound {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn end(self) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+}
+
+impl SerializeMap for ImpossibleCompound {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _key: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn end(self) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+}
+
+impl SerializeStruct for ImpossibleCompound {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn end(self) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+}
+
+impl SerializeStructVariant for ImpossibleCompound {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, _key: &str, _value: &T) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+
+    fn end(self) -> Result<()> {
+        Err(Error::data("invalid ext encoding".to_string(), usize::MAX))
+    }
+}
+
+impl<'a> SerdeSerializer for &'a mut ExtCaptureSerializer {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = ImpossibleCompound;
+    type SerializeTuple = ExtCaptureTuple<'a>;
+    type SerializeTupleStruct = ImpossibleCompound;
+    type SerializeTupleVariant = ImpossibleCompound;
+    type SerializeMap = ImpossibleCompound;
+    type SerializeStruct = ImpossibleCompound;
+    type SerializeStructVariant = ImpossibleCompound;
+
+    fn is_human_readable(&self) -> bool {
+        false
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<()> {
+        self.tag = Some(v);
+        Ok(())
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        if v >= i8::MIN as i64 && v <= i8::MAX as i64 {
+            self.tag = Some(v as i8);
+            Ok(())
+        } else {
+            Err(Error::data(
+                format!("ext tag {} out of i8 range", v),
+                usize::MAX,
+            ))
+        }
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        if v <= i8::MAX as u64 {
+            self.tag = Some(v as i8);
+            Ok(())
+        } else {
+            Err(Error::data(
+                format!("ext tag {} out of i8 range", v),
+                usize::MAX,
+            ))
+        }
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<()> {
+        self.data = Some(v.to_vec());
+        Ok(())
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<ExtCaptureTuple<'a>> {
+        if len != 2 {
+            return Err(Error::data(
+                "expected 2-tuple (tag, bytes) for ext".to_string(),
+                usize::MAX,
+            ));
+        }
+        Ok(ExtCaptureTuple { cap: self })
+    }
+
+    fn serialize_bool(self, _v: bool) -> Result<()> {
+        Err(ser::Error::custom("unexpected bool in ext"))
+    }
+
+    fn serialize_f64(self, _v: f64) -> Result<()> {
+        Err(ser::Error::custom("unexpected float in ext"))
+    }
+
+    fn serialize_str(self, _v: &str) -> Result<()> {
+        Err(ser::Error::custom("unexpected str in ext"))
+    }
+
+    fn serialize_none(self) -> Result<()> {
+        Err(ser::Error::custom("unexpected none in ext"))
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, _v: &T) -> Result<()> {
+        Err(ser::Error::custom("unexpected some in ext"))
+    }
+
+    fn serialize_unit(self) -> Result<()> {
+        Err(ser::Error::custom("unexpected unit in ext"))
+    }
+
+    fn serialize_unit_struct(self, _name: &str) -> Result<()> {
+        Err(ser::Error::custom("unexpected unit struct in ext"))
+    }
+
+    fn serialize_unit_variant(self, _n: &str, _i: u32, _v: &str) -> Result<()> {
+        Err(ser::Error::custom("unexpected unit variant in ext"))
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _n: &str, _v: &T) -> Result<()> {
+        Err(ser::Error::custom("unexpected newtype struct in ext"))
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _n: &str,
+        _i: u32,
+        _v: &str,
+        _val: &T,
+    ) -> Result<()> {
+        Err(ser::Error::custom("unexpected newtype variant in ext"))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<ImpossibleCompound> {
+        Err(ser::Error::custom("unexpected seq in ext"))
+    }
+
+    fn serialize_tuple_struct(self, _n: &str, _len: usize) -> Result<ImpossibleCompound> {
+        Err(ser::Error::custom("unexpected tuple struct in ext"))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _n: &str,
+        _i: u32,
+        _v: &str,
+        _len: usize,
+    ) -> Result<ImpossibleCompound> {
+        Err(ser::Error::custom("unexpected tuple variant in ext"))
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<ImpossibleCompound> {
+        Err(ser::Error::custom("unexpected map in ext"))
+    }
+
+    fn serialize_struct(self, _n: &str, _len: usize) -> Result<ImpossibleCompound> {
+        Err(ser::Error::custom("unexpected struct in ext"))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _n: &str,
+        _i: u32,
+        _v: &str,
+        _len: usize,
+    ) -> Result<ImpossibleCompound> {
+        Err(ser::Error::custom("unexpected struct variant in ext"))
+    }
+}

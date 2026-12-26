@@ -1,0 +1,43 @@
+use msgpack::{ByteBuf, Deserializer, Serializer, Timestamp, Value};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Telemetry {
+    device_id: String,
+    seq: u64,
+    temp_c: f32,
+    raw_sample: ByteBuf,
+    recorded_at: Timestamp,
+}
+
+fn main() {
+    let reading = Telemetry {
+        device_id: "sensor-01".to_string(),
+        seq: 1024,
+        temp_c: 23.75,
+        raw_sample: ByteBuf::from(vec![0x01, 0x02, 0xfe, 0xff]),
+        recorded_at: Timestamp::new(1_735_171_200, 250_000_000).unwrap(),
+    };
+
+    // Named (map) vs Compact (array)
+    let named = msgpack::to_vec(&reading).unwrap();
+    let compact = msgpack::to_vec_compact(&reading).unwrap();
+    println!("Named size: {} bytes, Compact size: {} bytes", named.len(), compact.len());
+
+    // Decode back into typed struct or untyped Value
+    let decoded: Telemetry = msgpack::from_slice(compact.as_slice()).unwrap();
+    assert_eq!(decoded, reading);
+
+    let dom: Value = msgpack::from_slice(named.as_slice()).unwrap();
+    println!("Device from DOM: {:?}", dom.get("device_id").unwrap().as_str());
+
+    // Stream multiple values
+    let mut ser = Serializer::new(Vec::<u8>::new());
+    reading.serialize(&mut ser).unwrap();
+    reading.serialize(&mut ser).unwrap();
+    let stream_bytes = ser.into_inner();
+    let count = Deserializer::from_slice(stream_bytes.as_slice())
+        .into_iter::<Telemetry>()
+        .count();
+    println!("Decoded {} streamed records", count);
+}

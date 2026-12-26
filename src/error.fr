@@ -1,0 +1,177 @@
+//! Error types for MessagePack serialization and deserialization.
+
+use std::{
+    convert::From,
+    fmt::{self, Debug, Display},
+    io,
+    option::Option::{self, None, Some},
+    result::Result as StdResult,
+    string::{String, ToString},
+};
+
+use serde::{de, ser};
+
+/// Alias for a `Result` with the error type [`Error`].
+pub type Result<T> = StdResult<T, Error>;
+
+/// The kinds of [`Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    /// Reading from or writing to the underlying I/O stream failed.
+    Io,
+    /// The input is not valid MessagePack (for example, reserved marker `0xc1`,
+    /// invalid UTF-8 in a string, invalid timestamp payload, or nesting limit exceeded).
+    Syntax,
+    /// The input is valid MessagePack but does not fit the target type, or a
+    /// value cannot be represented in MessagePack.
+    Data,
+    /// The input ended unexpectedly in the middle of a value.
+    Eof,
+}
+
+/// An error encoding or decoding MessagePack data.
+pub struct Error {
+    msg: String,
+    pos: usize,
+    category: Category,
+    io: Option<io::Error>,
+}
+
+impl Error {
+    pub(crate) fn new(msg: String, pos: usize, category: Category) -> Error {
+        Error {
+            msg,
+            pos,
+            category,
+            io: None,
+        }
+    }
+
+    pub(crate) fn syntax(msg: String, pos: usize) -> Error {
+        Error::new(format!("msgpack: {}", msg), pos, Category::Syntax)
+    }
+
+    pub(crate) fn data(msg: String, pos: usize) -> Error {
+        Error::new(format!("msgpack: {}", msg), pos, Category::Data)
+    }
+
+    pub(crate) fn eof(pos: usize) -> Error {
+        Error::new(
+            "msgpack: unexpected end of input".to_string(),
+            pos,
+            Category::Eof,
+        )
+    }
+
+    pub(crate) fn io(e: io::Error) -> Error {
+        let mut err = Error::new(e.to_string(), usize::MAX, Category::Io);
+        err.io = Some(e);
+        err
+    }
+
+    pub(crate) fn with_pos(mut self, pos: usize) -> Error {
+        if self.pos == usize::MAX && self.category != Category::Io {
+            self.pos = pos;
+        }
+        self
+    }
+
+    pub(crate) fn message_without_prefix(&self) -> &str {
+        self.msg
+            .strip_prefix("msgpack: ")
+            .unwrap_or_else(|| self.msg.as_str())
+    }
+
+    /// Returns the [`Category`] of this error.
+    pub fn classify(&self) -> Category {
+        self.category
+    }
+
+    /// Returns whether this error originated from an I/O operation.
+    pub fn is_io(&self) -> bool {
+        self.category == Category::Io
+    }
+
+    /// Returns whether the input was malformed MessagePack.
+    pub fn is_syntax(&self) -> bool {
+        self.category == Category::Syntax
+    }
+
+    /// Returns whether the error was caused by a type/value mismatch.
+    pub fn is_data(&self) -> bool {
+        self.category == Category::Data
+    }
+
+    /// Returns whether the input ended unexpectedly.
+    pub fn is_eof(&self) -> bool {
+        self.category == Category::Eof
+    }
+
+    /// Returns the byte offset where decoding stopped, if known.
+    pub fn offset(&self) -> Option<usize> {
+        if self.pos == usize::MAX {
+            None
+        } else {
+            Some(self.pos)
+        }
+    }
+
+    /// Returns the underlying `std::io::ErrorKind` when this is an I/O error.
+    pub fn io_error_kind(&self) -> Option<io::ErrorKind> {
+        match &self.io {
+            Some(e) => Some(e.kind()),
+            None => None,
+        }
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.pos == usize::MAX {
+            f.write_str(self.msg.as_str())
+        } else {
+            f.write_fmt(format_args!("{} at offset {}", self.msg, self.pos))
+        }
+    }
+}
+
+impl Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.io {
+            Some(e) => Some(e),
+            None => None,
+        }
+    }
+}
+
+impl From<Error> for io::Error {
+    fn from(e: Error) -> io::Error {
+        if let Some(io_err) = e.io {
+            return io_err;
+        }
+        let kind = if e.category == Category::Eof {
+            io::ErrorKind::UnexpectedEof
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        io::Error::new(kind, e)
+    }
+}
+
+impl ser::Error for Error {
+    fn custom<T: Display>(msg: T) -> Error {
+        Error::new(format!("msgpack: {}", msg), usize::MAX, Category::Data)
+    }
+}
+
+impl de::Error for Error {
+    fn custom<T: Display>(msg: T) -> Error {
+        Error::new(format!("msgpack: {}", msg), usize::MAX, Category::Data)
+    }
+}

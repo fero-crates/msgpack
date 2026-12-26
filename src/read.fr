@@ -1,0 +1,339 @@
+//! Byte input abstractions for MessagePack deserialization.
+//!
+//! [`SliceRead`] borrows strings and binary slices directly from `&'de [u8]`
+//! without copying; [`IoRead`] streams incrementally from any `std::io::Read`.
+
+use std::{
+    io,
+    ops::Deref,
+    option::Option::{self, None, Some},
+    result::Result::{Err, Ok},
+    str,
+    vec::Vec,
+};
+
+use crate::error::{Error, Result};
+
+/// A byte slice read from input: either borrowed directly from `&'de [u8]`
+/// (zero-copy) or copied into a transient scratch buffer.
+pub enum Reference<'de, 's> {
+    /// Borrowed directly from the `'de` input buffer.
+    Borrowed(&'de [u8]),
+    /// Copied into a transient scratch buffer.
+    Copied(&'s [u8]),
+}
+
+impl<'de, 's> Reference<'de, 's> {
+    /// Returns the underlying byte slice regardless of whether it was borrowed
+    /// or copied.
+    pub fn as_slice(&self) -> &[u8] {
+        match *self {
+            Reference::Borrowed(b) => b,
+            Reference::Copied(b) => b,
+        }
+    }
+}
+
+impl<'de, 's> Deref for Reference<'de, 's> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// A UTF-8 string slice read from input: either borrowed directly from
+/// `&'de [u8]` (zero-copy) or copied into a transient scratch buffer.
+pub(crate) enum StrReference<'de, 's> {
+    Borrowed(&'de str),
+    Copied(&'s str),
+}
+
+/// Source of bytes for [`Deserializer`](crate::Deserializer).
+pub trait Read<'de> {
+    /// Returns the current byte offset in the input stream.
+    fn position(&self) -> usize;
+
+    /// Peeks the next byte without advancing, or `Ok(None)` at EOF.
+    fn peek_byte(&mut self) -> Result<Option<u8>>;
+
+    /// Reads and consumes the next byte, returning an EOF error if no bytes
+    /// remain.
+    fn next_byte(&mut self) -> Result<u8>;
+
+    /// Reads exactly `buf.len()` bytes into `buf`.
+    fn read_exact_into(&mut self, buf: &mut [u8]) -> Result<()>;
+
+    /// Reads exactly `len` bytes, either borrowing directly for `'de` or
+    /// filling `scratch`.
+    fn read_bytes<'s>(
+        &mut self,
+        len: usize,
+        scratch: &'s mut Vec<u8>,
+    ) -> Result<Reference<'de, 's>>;
+
+    /// Reads a big-endian `u16`.
+    fn read_u16(&mut self) -> Result<u16> {
+        let mut buf = [0u8; 2];
+        self.read_exact_into(&mut buf)?;
+        Ok(u16::from_be_bytes(buf))
+    }
+
+    /// Reads a big-endian `u32`.
+    fn read_u32(&mut self) -> Result<u32> {
+        let mut buf = [0u8; 4];
+        self.read_exact_into(&mut buf)?;
+        Ok(u32::from_be_bytes(buf))
+    }
+
+    /// Reads a big-endian `u64`.
+    fn read_u64(&mut self) -> Result<u64> {
+        let mut buf = [0u8; 8];
+        self.read_exact_into(&mut buf)?;
+        Ok(u64::from_be_bytes(buf))
+    }
+
+    /// Reads a big-endian `f32`.
+    fn read_f32(&mut self) -> Result<f32> {
+        let mut buf = [0u8; 4];
+        self.read_exact_into(&mut buf)?;
+        Ok(f32::from_be_bytes(buf))
+    }
+
+    /// Reads a big-endian `f64`.
+    fn read_f64(&mut self) -> Result<f64> {
+        let mut buf = [0u8; 8];
+        self.read_exact_into(&mut buf)?;
+        Ok(f64::from_be_bytes(buf))
+    }
+
+    /// Skips exactly `len` bytes without allocating the full payload.
+    fn skip_bytes(&mut self, len: usize) -> Result<()>;
+}
+
+pub(crate) fn read_str<'de, 's, R: Read<'de>>(
+    read: &mut R,
+    len: usize,
+    scratch: &'s mut Vec<u8>,
+) -> Result<StrReference<'de, 's>> {
+    let start = read.position();
+    match read.read_bytes(len, scratch)? {
+        Reference::Borrowed(b) => match str::from_utf8(b) {
+            Ok(s) => Ok(StrReference::Borrowed(s)),
+            Err(_) => Err(Error::syntax("invalid UTF-8 in string".to_string(), start)),
+        },
+        Reference::Copied(b) => match str::from_utf8(b) {
+            Ok(s) => Ok(StrReference::Copied(s)),
+            Err(_) => Err(Error::syntax("invalid UTF-8 in string".to_string(), start)),
+        },
+    }
+}
+
+/// Zero-copy [`Read`] implementation backed by a byte slice `&'de [u8]`.
+pub struct SliceRead<'de> {
+    slice: &'de [u8],
+    pos: usize,
+}
+
+impl<'de> SliceRead<'de> {
+    /// Creates a new reader over `slice`.
+    pub fn new(slice: &'de [u8]) -> SliceRead<'de> {
+        SliceRead { slice, pos: 0 }
+    }
+
+    /// Returns the remaining unread bytes.
+    pub fn remaining(&self) -> &'de [u8] {
+        &self.slice[self.pos..]
+    }
+}
+
+impl<'de> Read<'de> for SliceRead<'de> {
+    fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn peek_byte(&mut self) -> Result<Option<u8>> {
+        if self.pos < self.slice.len() {
+            Ok(Some(self.slice[self.pos]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_byte(&mut self) -> Result<u8> {
+        if self.pos < self.slice.len() {
+            let b = self.slice[self.pos];
+            self.pos += 1;
+            Ok(b)
+        } else {
+            Err(Error::eof(self.pos))
+        }
+    }
+
+    fn read_exact_into(&mut self, buf: &mut [u8]) -> Result<()> {
+        let len = buf.len();
+        if self.slice.len() - self.pos < len {
+            return Err(Error::eof(self.slice.len()));
+        }
+        buf.copy_from_slice(&self.slice[self.pos..self.pos + len]);
+        self.pos += len;
+        Ok(())
+    }
+
+    fn read_bytes<'s>(
+        &mut self,
+        len: usize,
+        _scratch: &'s mut Vec<u8>,
+    ) -> Result<Reference<'de, 's>> {
+        if self.slice.len() - self.pos < len {
+            return Err(Error::eof(self.slice.len()));
+        }
+        let s = &self.slice[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(Reference::Borrowed(s))
+    }
+
+    fn skip_bytes(&mut self, len: usize) -> Result<()> {
+        if self.slice.len() - self.pos < len {
+            return Err(Error::eof(self.slice.len()));
+        }
+        self.pos += len;
+        Ok(())
+    }
+}
+
+// Cap chunked growth when reading from untrusted io::Read streams so a
+// malicious 4 GiB length prefix cannot trigger an immediate OOM allocation.
+const IO_BUF_CAP: usize = 16384;
+
+/// Buffered streaming [`Read`] implementation over any `std::io::Read`.
+pub struct IoRead<R> {
+    reader: R,
+    buf: Vec<u8>,
+    head: usize,
+    tail: usize,
+    total_pos: usize,
+}
+
+impl<R: io::Read> IoRead<R> {
+    /// Creates a new buffered reader wrapping `reader`.
+    pub fn new(reader: R) -> IoRead<R> {
+        let mut buf = Vec::with_capacity(IO_BUF_CAP);
+        buf.resize(IO_BUF_CAP, 0u8);
+        IoRead {
+            reader,
+            buf,
+            head: 0,
+            tail: 0,
+            total_pos: 0,
+        }
+    }
+
+    /// Consumes the reader and returns the underlying `R`.
+    ///
+    /// Note that any bytes already prefetched into the internal read buffer
+    /// (up to 16 KiB) are discarded.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    fn fill(&mut self) -> Result<bool> {
+        if self.head < self.tail {
+            return Ok(true);
+        }
+        self.head = 0;
+        self.tail = 0;
+        loop {
+            match self.reader.read(self.buf.as_mut_slice()) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    self.tail = n;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(Error::io(e));
+                }
+            }
+        }
+    }
+}
+
+impl<'de, R: io::Read> Read<'de> for IoRead<R> {
+    fn position(&self) -> usize {
+        self.total_pos
+    }
+
+    fn peek_byte(&mut self) -> Result<Option<u8>> {
+        if self.fill()? {
+            Ok(Some(self.buf[self.head]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_byte(&mut self) -> Result<u8> {
+        if self.fill()? {
+            let b = self.buf[self.head];
+            self.head += 1;
+            self.total_pos = self.total_pos.saturating_add(1);
+            Ok(b)
+        } else {
+            Err(Error::eof(self.total_pos))
+        }
+    }
+
+    fn read_exact_into(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut done = 0usize;
+        while done < out.len() {
+            if !self.fill()? {
+                return Err(Error::eof(self.total_pos));
+            }
+            let avail = self.tail - self.head;
+            let take = (out.len() - done).min(avail);
+            out[done..done + take].copy_from_slice(&self.buf[self.head..self.head + take]);
+            self.head += take;
+            self.total_pos = self.total_pos.saturating_add(take);
+            done += take;
+        }
+        Ok(())
+    }
+
+    fn read_bytes<'s>(
+        &mut self,
+        len: usize,
+        scratch: &'s mut Vec<u8>,
+    ) -> Result<Reference<'de, 's>> {
+        scratch.clear();
+        let mut remaining = len;
+        while remaining > 0 {
+            if !self.fill()? {
+                return Err(Error::eof(self.total_pos));
+            }
+            let avail = self.tail - self.head;
+            let take = remaining.min(avail);
+            scratch.extend_from_slice(&self.buf[self.head..self.head + take]);
+            self.head += take;
+            self.total_pos = self.total_pos.saturating_add(take);
+            remaining -= take;
+        }
+        Ok(Reference::Copied(scratch.as_slice()))
+    }
+
+    fn skip_bytes(&mut self, len: usize) -> Result<()> {
+        let mut remaining = len;
+        while remaining > 0 {
+            if !self.fill()? {
+                return Err(Error::eof(self.total_pos));
+            }
+            let avail = self.tail - self.head;
+            let take = remaining.min(avail);
+            self.head += take;
+            self.total_pos = self.total_pos.saturating_add(take);
+            remaining -= take;
+        }
+        Ok(())
+    }
+}

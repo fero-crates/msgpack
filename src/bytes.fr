@@ -1,0 +1,226 @@
+//! Wrapper types for serializing and deserializing raw MessagePack `bin`
+//! payloads via `serde`.
+//!
+//! In `serde`, `Vec<u8>` and `&[u8]` serialize as sequences of integers
+//! (MessagePack arrays) by default. Wrapping a slice in [`Bytes`] or a buffer
+//! in [`ByteBuf`] uses `serialize_bytes` / `deserialize_bytes` so the data is
+//! encoded compactly as MessagePack `bin` (`bin8`/`bin16`/`bin32`) and can be
+//! borrowed zero-copy when deserializing from a slice.
+
+use std::{
+    convert::{AsRef, From},
+    fmt::{self, Formatter},
+    ops::{Deref, DerefMut},
+    result::Result,
+    vec::Vec,
+};
+
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{Error as DeError, SeqAccess, Visitor},
+};
+
+/// A borrowed byte slice that serializes as MessagePack `bin` and supports
+/// zero-copy deserialization from [`from_slice`](crate::from_slice).
+///
+/// # Examples
+///
+/// ```
+/// use msgpack::Bytes;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, Debug, PartialEq)]
+/// struct Packet<'a> {
+///     id: u32,
+///     payload: Bytes<'a>,
+/// }
+///
+/// let pkt = Packet {
+///     id: 7,
+///     payload: Bytes::new(b"\xde\xad\xbe\xef"),
+/// };
+/// let encoded = msgpack::to_vec(&pkt).unwrap();
+/// let decoded: Packet = msgpack::from_slice(encoded.as_slice()).unwrap();
+/// assert_eq!(decoded, pkt);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Bytes<'a>(pub &'a [u8]);
+
+impl<'a> Bytes<'a> {
+    /// Wraps a byte slice for MessagePack `bin` encoding.
+    pub fn new(bytes: &'a [u8]) -> Bytes<'a> {
+        Bytes(bytes)
+    }
+
+    /// Returns the inner byte slice.
+    pub fn as_slice(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
+impl<'a> Deref for Bytes<'a> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+impl<'a> AsRef<[u8]> for Bytes<'a> {
+    fn as_ref(&self) -> &[u8] {
+        self.0
+    }
+}
+
+impl<'a> From<&'a [u8]> for Bytes<'a> {
+    fn from(bytes: &'a [u8]) -> Bytes<'a> {
+        Bytes(bytes)
+    }
+}
+
+impl<'a> Serialize for Bytes<'a> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+struct BytesVisitor;
+
+impl<'de> Visitor<'de> for BytesVisitor {
+    type Value = Bytes<'de>;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a borrowed byte slice")
+    }
+
+    fn visit_borrowed_bytes<E: DeError>(self, v: &'de [u8]) -> Result<Bytes<'de>, E> {
+        Ok(Bytes(v))
+    }
+
+    fn visit_borrowed_str<E: DeError>(self, v: &'de str) -> Result<Bytes<'de>, E> {
+        Ok(Bytes(v.as_bytes()))
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for Bytes<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Bytes<'a>, D::Error> {
+        deserializer.deserialize_bytes(BytesVisitor)
+    }
+}
+
+/// An owned byte buffer (`Vec<u8>`) that serializes as MessagePack `bin`.
+///
+/// Deserializing `ByteBuf` accepts both MessagePack `bin` values and integer
+/// arrays for interoperability.
+///
+/// # Examples
+///
+/// ```
+/// use msgpack::ByteBuf;
+///
+/// let buf = ByteBuf::from(vec![1u8, 2, 3, 4]);
+/// let encoded = msgpack::to_vec(&buf).unwrap();
+/// // bin8 (0xc4), len 4, payload
+/// assert_eq!(encoded, vec![0xc4, 4, 1, 2, 3, 4]);
+/// let decoded: ByteBuf = msgpack::from_slice(encoded.as_slice()).unwrap();
+/// assert_eq!(decoded, buf);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ByteBuf(pub Vec<u8>);
+
+impl ByteBuf {
+    /// Creates a new empty `ByteBuf`.
+    pub fn new() -> ByteBuf {
+        ByteBuf(Vec::new())
+    }
+
+    /// Consumes the wrapper and returns the inner `Vec<u8>`.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// Returns the bytes as a slice.
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Deref for ByteBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl DerefMut for ByteBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for ByteBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for ByteBuf {
+    fn from(v: Vec<u8>) -> ByteBuf {
+        ByteBuf(v)
+    }
+}
+
+impl<'a> From<&'a [u8]> for ByteBuf {
+    fn from(v: &'a [u8]) -> ByteBuf {
+        ByteBuf(v.to_vec())
+    }
+}
+
+impl From<ByteBuf> for Vec<u8> {
+    fn from(b: ByteBuf) -> Vec<u8> {
+        b.0
+    }
+}
+
+impl Serialize for ByteBuf {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0.as_slice())
+    }
+}
+
+struct ByteBufVisitor;
+
+impl<'de> Visitor<'de> for ByteBufVisitor {
+    type Value = ByteBuf;
+
+    fn expecting(&self, f: &mut Formatter) -> fmt::Result {
+        f.write_str("a byte buffer")
+    }
+
+    fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<ByteBuf, E> {
+        Ok(ByteBuf(v.to_vec()))
+    }
+
+    fn visit_byte_buf<E: DeError>(self, v: Vec<u8>) -> Result<ByteBuf, E> {
+        Ok(ByteBuf(v))
+    }
+
+    fn visit_str<E: DeError>(self, v: &str) -> Result<ByteBuf, E> {
+        Ok(ByteBuf(v.as_bytes().to_vec()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ByteBuf, A::Error> {
+        let mut out = Vec::new();
+        while let Some(b) = seq.next_element::<u8>()? {
+            out.push(b);
+        }
+        Ok(ByteBuf(out))
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteBuf {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ByteBuf, D::Error> {
+        deserializer.deserialize_byte_buf(ByteBufVisitor)
+    }
+}

@@ -1,0 +1,378 @@
+//! Low-level MessagePack format markers and binary encoding primitives.
+
+use std::vec::Vec;
+
+use crate::error::{Error, Result};
+
+/// A decoded MessagePack format marker byte.
+///
+/// Each value in a MessagePack stream begins with a single marker byte
+/// identifying its type and, for compact `fix*` forms, embedding its small
+/// value or length directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marker {
+    /// Positive fixint (`0x00..=0x7f`), embedding a 7-bit unsigned integer.
+    FixPos(u8),
+    /// Fixmap (`0x80..=0x8f`), embedding a map length in `0..=15`.
+    FixMap(u8),
+    /// Fixarray (`0x90..=0x9f`), embedding an array length in `0..=15`.
+    FixArray(u8),
+    /// Fixstr (`0xa0..=0xbf`), embedding a UTF-8 string byte length in `0..=31`.
+    FixStr(u8),
+    /// Nil (`0xc0`).
+    Nil,
+    /// Reserved / never-used byte (`0xc1`).
+    Reserved,
+    /// Boolean `false` (`0xc2`).
+    False,
+    /// Boolean `true` (`0xc3`).
+    True,
+    /// Binary with 8-bit length (`0xc4`).
+    Bin8,
+    /// Binary with 16-bit big-endian length (`0xc5`).
+    Bin16,
+    /// Binary with 32-bit big-endian length (`0xc6`).
+    Bin32,
+    /// Extension with 8-bit length (`0xc7`).
+    Ext8,
+    /// Extension with 16-bit big-endian length (`0xc8`).
+    Ext16,
+    /// Extension with 32-bit big-endian length (`0xc9`).
+    Ext32,
+    /// IEEE 754 single-precision big-endian float (`0xca`).
+    F32,
+    /// IEEE 754 double-precision big-endian float (`0xcb`).
+    F64,
+    /// 8-bit unsigned integer (`0xcc`).
+    U8,
+    /// 16-bit big-endian unsigned integer (`0xcd`).
+    U16,
+    /// 32-bit big-endian unsigned integer (`0xce`).
+    U32,
+    /// 64-bit big-endian unsigned integer (`0xcf`).
+    U64,
+    /// 8-bit signed integer (`0xd0`).
+    I8,
+    /// 16-bit big-endian signed integer (`0xd1`).
+    I16,
+    /// 32-bit big-endian signed integer (`0xd2`).
+    I32,
+    /// 64-bit big-endian signed integer (`0xd3`).
+    I64,
+    /// 1-byte fixed extension (`0xd4`).
+    FixExt1,
+    /// 2-byte fixed extension (`0xd5`).
+    FixExt2,
+    /// 4-byte fixed extension (`0xd6`).
+    FixExt4,
+    /// 8-byte fixed extension (`0xd7`).
+    FixExt8,
+    /// 16-byte fixed extension (`0xd8`).
+    FixExt16,
+    /// UTF-8 string with 8-bit byte length (`0xd9`).
+    Str8,
+    /// UTF-8 string with 16-bit big-endian byte length (`0xda`).
+    Str16,
+    /// UTF-8 string with 32-bit big-endian byte length (`0xdb`).
+    Str32,
+    /// Array with 16-bit big-endian length (`0xdc`).
+    Array16,
+    /// Array with 32-bit big-endian length (`0xdd`).
+    Array32,
+    /// Map with 16-bit big-endian pair count (`0xde`).
+    Map16,
+    /// Map with 32-bit big-endian pair count (`0xdf`).
+    Map32,
+    /// Negative fixint (`0xe0..=0xff`), embedding a signed integer in `-32..=-1`.
+    FixNeg(i8),
+}
+
+impl Marker {
+    /// Decodes a raw MessagePack leading byte into a [`Marker`].
+    pub fn from_u8(b: u8) -> Marker {
+        match b {
+            0x00..=0x7f => Marker::FixPos(b),
+            0x80..=0x8f => Marker::FixMap(b & 0x0f),
+            0x90..=0x9f => Marker::FixArray(b & 0x0f),
+            0xa0..=0xbf => Marker::FixStr(b & 0x1f),
+            0xc0 => Marker::Nil,
+            0xc1 => Marker::Reserved,
+            0xc2 => Marker::False,
+            0xc3 => Marker::True,
+            0xc4 => Marker::Bin8,
+            0xc5 => Marker::Bin16,
+            0xc6 => Marker::Bin32,
+            0xc7 => Marker::Ext8,
+            0xc8 => Marker::Ext16,
+            0xc9 => Marker::Ext32,
+            0xca => Marker::F32,
+            0xcb => Marker::F64,
+            0xcc => Marker::U8,
+            0xcd => Marker::U16,
+            0xce => Marker::U32,
+            0xcf => Marker::U64,
+            0xd0 => Marker::I8,
+            0xd1 => Marker::I16,
+            0xd2 => Marker::I32,
+            0xd3 => Marker::I64,
+            0xd4 => Marker::FixExt1,
+            0xd5 => Marker::FixExt2,
+            0xd6 => Marker::FixExt4,
+            0xd7 => Marker::FixExt8,
+            0xd8 => Marker::FixExt16,
+            0xd9 => Marker::Str8,
+            0xda => Marker::Str16,
+            0xdb => Marker::Str32,
+            0xdc => Marker::Array16,
+            0xdd => Marker::Array32,
+            0xde => Marker::Map16,
+            0xdf => Marker::Map32,
+            0xe0..=0xff => Marker::FixNeg(b as i8),
+        }
+    }
+
+    /// Encodes a [`Marker`] back into its leading byte.
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Marker::FixPos(v) => v & 0x7f,
+            Marker::FixMap(n) => 0x80 | (n & 0x0f),
+            Marker::FixArray(n) => 0x90 | (n & 0x0f),
+            Marker::FixStr(n) => 0xa0 | (n & 0x1f),
+            Marker::Nil => 0xc0,
+            Marker::Reserved => 0xc1,
+            Marker::False => 0xc2,
+            Marker::True => 0xc3,
+            Marker::Bin8 => 0xc4,
+            Marker::Bin16 => 0xc5,
+            Marker::Bin32 => 0xc6,
+            Marker::Ext8 => 0xc7,
+            Marker::Ext16 => 0xc8,
+            Marker::Ext32 => 0xc9,
+            Marker::F32 => 0xca,
+            Marker::F64 => 0xcb,
+            Marker::U8 => 0xcc,
+            Marker::U16 => 0xcd,
+            Marker::U32 => 0xce,
+            Marker::U64 => 0xcf,
+            Marker::I8 => 0xd0,
+            Marker::I16 => 0xd1,
+            Marker::I32 => 0xd2,
+            Marker::I64 => 0xd3,
+            Marker::FixExt1 => 0xd4,
+            Marker::FixExt2 => 0xd5,
+            Marker::FixExt4 => 0xd6,
+            Marker::FixExt8 => 0xd7,
+            Marker::FixExt16 => 0xd8,
+            Marker::Str8 => 0xd9,
+            Marker::Str16 => 0xda,
+            Marker::Str32 => 0xdb,
+            Marker::Array16 => 0xdc,
+            Marker::Array32 => 0xdd,
+            Marker::Map16 => 0xde,
+            Marker::Map32 => 0xdf,
+            Marker::FixNeg(v) => 0xe0 | ((v as u8) & 0x1f),
+        }
+    }
+}
+
+/// Appends a MessagePack `nil` byte (`0xc0`) to `out`.
+pub fn write_nil(out: &mut Vec<u8>) {
+    out.push(0xc0);
+}
+
+/// Appends a MessagePack boolean (`0xc2` or `0xc3`) to `out`.
+pub fn write_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 0xc3 } else { 0xc2 });
+}
+
+/// Appends an unsigned 64-bit integer using its smallest MessagePack encoding.
+pub fn write_uint(out: &mut Vec<u8>, v: u64) {
+    if v <= 0x7f {
+        out.push(v as u8);
+    } else if v <= u8::MAX as u64 {
+        out.push(0xcc);
+        out.push(v as u8);
+    } else if v <= u16::MAX as u64 {
+        out.push(0xcd);
+        out.extend_from_slice(&(v as u16).to_be_bytes());
+    } else if v <= u32::MAX as u64 {
+        out.push(0xce);
+        out.extend_from_slice(&(v as u32).to_be_bytes());
+    } else {
+        out.push(0xcf);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// Appends a signed 64-bit integer using its smallest MessagePack encoding.
+///
+/// Non-negative values are encoded in the most compact positive integer format
+/// (`fixint` / `uint*`).
+pub fn write_sint(out: &mut Vec<u8>, v: i64) {
+    if v >= 0 {
+        write_uint(out, v as u64);
+    } else if v >= -32 {
+        out.push(v as i8 as u8);
+    } else if v >= i8::MIN as i64 {
+        out.push(0xd0);
+        out.push(v as i8 as u8);
+    } else if v >= i16::MIN as i64 {
+        out.push(0xd1);
+        out.extend_from_slice(&(v as i16).to_be_bytes());
+    } else if v >= i32::MIN as i64 {
+        out.push(0xd2);
+        out.extend_from_slice(&(v as i32).to_be_bytes());
+    } else {
+        out.push(0xd3);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+/// Appends an IEEE 754 `f32` (`0xca` + 4 big-endian bytes) to `out`.
+pub fn write_f32(out: &mut Vec<u8>, v: f32) {
+    out.push(0xca);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+/// Appends an IEEE 754 `f64` (`0xcb` + 8 big-endian bytes) to `out`.
+pub fn write_f64(out: &mut Vec<u8>, v: f64) {
+    out.push(0xcb);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+/// Appends a MessagePack UTF-8 string header and payload to `out`.
+///
+/// # Errors
+///
+/// Returns an error if `s.len()` exceeds `u32::MAX`.
+pub fn write_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+    let len = s.len();
+    if len <= 31 {
+        out.push(0xa0 | (len as u8));
+    } else if len <= u8::MAX as usize {
+        out.push(0xd9);
+        out.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(0xda);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= u32::MAX as usize {
+        out.push(0xdb);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    } else {
+        return Err(Error::data(
+            format!("string length {} exceeds u32::MAX", len),
+            usize::MAX,
+        ));
+    }
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+/// Appends a MessagePack binary (`bin`) header and payload to `out`.
+///
+/// # Errors
+///
+/// Returns an error if `bytes.len()` exceeds `u32::MAX`.
+pub fn write_bin(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let len = bytes.len();
+    if len <= u8::MAX as usize {
+        out.push(0xc4);
+        out.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(0xc5);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= u32::MAX as usize {
+        out.push(0xc6);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    } else {
+        return Err(Error::data(
+            format!("binary length {} exceeds u32::MAX", len),
+            usize::MAX,
+        ));
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Appends a MessagePack array length header to `out`.
+///
+/// # Errors
+///
+/// Returns an error if `len` exceeds `u32::MAX`.
+pub fn write_array_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len <= 15 {
+        out.push(0x90 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        out.push(0xdc);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= u32::MAX as usize {
+        out.push(0xdd);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    } else {
+        return Err(Error::data(
+            format!("array length {} exceeds u32::MAX", len),
+            usize::MAX,
+        ));
+    }
+    Ok(())
+}
+
+/// Appends a MessagePack map entry-count header to `out`.
+///
+/// # Errors
+///
+/// Returns an error if `len` exceeds `u32::MAX`.
+pub fn write_map_len(out: &mut Vec<u8>, len: usize) -> Result<()> {
+    if len <= 15 {
+        out.push(0x80 | (len as u8));
+    } else if len <= u16::MAX as usize {
+        out.push(0xde);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= u32::MAX as usize {
+        out.push(0xdf);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    } else {
+        return Err(Error::data(
+            format!("map length {} exceeds u32::MAX", len),
+            usize::MAX,
+        ));
+    }
+    Ok(())
+}
+
+/// Appends a MessagePack extension header (`fixext*` or `ext*`) and payload to `out`.
+///
+/// # Errors
+///
+/// Returns an error if `data.len()` exceeds `u32::MAX`.
+pub fn write_ext(out: &mut Vec<u8>, tag: i8, data: &[u8]) -> Result<()> {
+    let len = data.len();
+    match len {
+        1 => out.push(0xd4),
+        2 => out.push(0xd5),
+        4 => out.push(0xd6),
+        8 => out.push(0xd7),
+        16 => out.push(0xd8),
+        _ if len <= u8::MAX as usize => {
+            out.push(0xc7);
+            out.push(len as u8);
+        }
+        _ if len <= u16::MAX as usize => {
+            out.push(0xc8);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        _ if len <= u32::MAX as usize => {
+            out.push(0xc9);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+        _ => {
+            return Err(Error::data(
+                format!("ext length {} exceeds u32::MAX", len),
+                usize::MAX,
+            ));
+        }
+    }
+    out.push(tag as u8);
+    out.extend_from_slice(data);
+    Ok(())
+}

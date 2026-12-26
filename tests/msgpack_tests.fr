@@ -1,0 +1,432 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Cursor,
+};
+
+use msgpack::{
+    ByteBuf, Bytes, Category, Deserializer, Ext, Integer, Serializer, Timestamp, Value,
+    from_reader, from_slice, from_value, to_value, to_vec, to_vec_compact, to_vec_named, to_writer,
+    to_writer_compact, wire::Marker,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+enum Shape {
+    Empty,
+    Radius(f64),
+    Rect(u32, u32),
+    Named { label: String, area: f64 },
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Record<'a> {
+    title: &'a str,
+    raw: Bytes<'a>,
+    #[serde(default)]
+    score: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'a str>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct SpecDoc {
+    compact: bool,
+    schema: u8,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct WithExt {
+    ext: Ext,
+    ts32: Timestamp,
+    ts64: Timestamp,
+    ts96: Timestamp,
+}
+
+#[test]
+fn spec_golden_vectors() {
+    // Nil & booleans
+    assert_eq!(to_vec(&()).unwrap(), vec![0xc0]);
+    assert_eq!(to_vec(&Option::<i32>::None).unwrap(), vec![0xc0]);
+    assert_eq!(to_vec(&false).unwrap(), vec![0xc2]);
+    assert_eq!(to_vec(&true).unwrap(), vec![0xc3]);
+
+    // Positive & negative fixints
+    assert_eq!(to_vec(&0u8).unwrap(), vec![0x00]);
+    assert_eq!(to_vec(&127u8).unwrap(), vec![0x7f]);
+    assert_eq!(to_vec(&-1i8).unwrap(), vec![0xff]);
+    assert_eq!(to_vec(&-32i8).unwrap(), vec![0xe0]);
+
+    // Integer boundary promotions
+    assert_eq!(to_vec(&128u16).unwrap(), vec![0xcc, 0x80]);
+    assert_eq!(to_vec(&255u16).unwrap(), vec![0xcc, 0xff]);
+    assert_eq!(to_vec(&256u16).unwrap(), vec![0xcd, 0x01, 0x00]);
+    assert_eq!(to_vec(&65536u32).unwrap(), vec![0xce, 0x00, 0x01, 0x00, 0x00]);
+    assert_eq!(
+        to_vec(&0x0000_0001_0000_0000u64).unwrap(),
+        vec![0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]
+    );
+    assert_eq!(to_vec(&-33i16).unwrap(), vec![0xd0, 0xdf]);
+    assert_eq!(to_vec(&-128i16).unwrap(), vec![0xd0, 0x80]);
+    assert_eq!(to_vec(&-129i16).unwrap(), vec![0xd1, 0xff, 0x7f]);
+    assert_eq!(to_vec(&-32769i32).unwrap(), vec![0xd2, 0xff, 0xff, 0x7f, 0xff]);
+    assert_eq!(
+        to_vec(&i64::MIN).unwrap(),
+        vec![0xd3, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    );
+
+    // Floats (IEEE 754 big-endian)
+    assert_eq!(to_vec(&1.5f32).unwrap(), vec![0xca, 0x3f, 0xc0, 0x00, 0x00]);
+    assert_eq!(
+        to_vec(&1.5f64).unwrap(),
+        vec![0xcb, 0x3f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    );
+
+    // Strings: fixstr, str8, str16
+    assert_eq!(to_vec("hi").unwrap(), vec![0xa2, b'h', b'i']);
+    let s32 = "a".repeat(32);
+    let enc32 = to_vec(s32.as_str()).unwrap();
+    assert_eq!(enc32[0], 0xd9);
+    assert_eq!(enc32[1], 32);
+    assert_eq!(from_slice::<String>(enc32.as_slice()).unwrap(), s32);
+
+    let s300 = "x".repeat(300);
+    let enc300 = to_vec(s300.as_str()).unwrap();
+    assert_eq!(enc300[0], 0xda);
+    assert_eq!(enc300[1], 0x01);
+    assert_eq!(enc300[2], 0x2c);
+    assert_eq!(from_slice::<String>(enc300.as_slice()).unwrap(), s300);
+
+    // Binary: bin8, bin16
+    let b3 = Bytes::new(b"\x01\x02\x03");
+    assert_eq!(to_vec(&b3).unwrap(), vec![0xc4, 3, 1, 2, 3]);
+    let big = vec![0xab_u8; 300];
+    let enc_big = to_vec(&Bytes::new(big.as_slice())).unwrap();
+    assert_eq!(enc_big[0], 0xc5);
+    assert_eq!(enc_big[1], 0x01);
+    assert_eq!(enc_big[2], 0x2c);
+    assert_eq!(from_slice::<ByteBuf>(enc_big.as_slice()).unwrap().into_vec(), big);
+
+    // Official spec example: {"compact": true, "schema": 0}
+    let spec_bytes: [u8; 18] = [
+        0x82, 0xa7, b'c', b'o', b'm', b'p', b'a', b'c', b't', 0xc3, 0xa6, b's', b'c', b'h', b'e',
+        b'm', b'a', 0x00,
+    ];
+    let doc = SpecDoc {
+        compact: true,
+        schema: 0,
+    };
+    assert_eq!(to_vec(&doc).unwrap(), spec_bytes.to_vec());
+    assert_eq!(from_slice::<SpecDoc>(&spec_bytes).unwrap(), doc);
+}
+
+#[test]
+fn marker_roundtrip() {
+    for b in 0u16..=255u16 {
+        let byte = b as u8;
+        let m = Marker::from_u8(byte);
+        assert_eq!(m.to_u8(), byte);
+    }
+}
+
+#[test]
+fn structs_named_and_compact() {
+    let p = Point { x: -10, y: 200 };
+    let named = to_vec_named(&p).unwrap();
+    let compact = to_vec_compact(&p).unwrap();
+    assert!(compact.len() < named.len());
+    assert_eq!(compact, vec![0x92, 0xf6, 0xcc, 0xc8]);
+
+    // Deserializer accepts both transparently.
+    assert_eq!(from_slice::<Point>(named.as_slice()).unwrap(), p);
+    assert_eq!(from_slice::<Point>(compact.as_slice()).unwrap(), p);
+
+    // Writer variants
+    let mut w_named = Vec::new();
+    to_writer(&mut w_named, &p).unwrap();
+    assert_eq!(w_named, named);
+
+    let mut w_compact = Vec::new();
+    to_writer_compact(&mut w_compact, &p).unwrap();
+    assert_eq!(w_compact, compact);
+}
+
+#[test]
+fn enums_named_and_compact() {
+    let shapes = vec![
+        Shape::Empty,
+        Shape::Radius(2.5),
+        Shape::Rect(10, 20),
+        Shape::Named {
+            label: "box".to_string(),
+            area: 200.0,
+        },
+    ];
+
+    let enc_named = to_vec(&shapes).unwrap();
+    assert_eq!(from_slice::<Vec<Shape>>(enc_named.as_slice()).unwrap(), shapes);
+
+    let enc_compact = to_vec_compact(&shapes).unwrap();
+    assert_eq!(from_slice::<Vec<Shape>>(enc_compact.as_slice()).unwrap(), shapes);
+}
+
+#[test]
+fn zero_copy_borrowing_and_serde_attrs() {
+    let rec = Record {
+        title: "hello world",
+        raw: Bytes::new(b"\x00\xff\x10\x20"),
+        score: -999,
+        note: None,
+    };
+    let encoded = to_vec(&rec).unwrap();
+    let decoded: Record = from_slice(encoded.as_slice()).unwrap();
+    assert_eq!(decoded, rec);
+
+    // Confirm pointer actually points inside `encoded` (true zero-copy).
+    let base = encoded.as_ptr() as usize;
+    let end = base + encoded.len();
+    let title_ptr = decoded.title.as_ptr() as usize;
+    let raw_ptr = decoded.raw.as_slice().as_ptr() as usize;
+    assert!(title_ptr >= base && title_ptr < end);
+    assert!(raw_ptr >= base && raw_ptr < end);
+
+    // Unknown field skipped + default applied
+    let val = Value::Map(
+        vec![
+        (Value::from("title"), Value::from("partial")),
+        (Value::from("raw"), Value::Binary(vec![9, 8])),
+        (Value::from("ignored"), Value::Array(vec![Value::from(1), Value::from(true)])),
+    ],
+    );
+    let bytes = val.to_vec().unwrap();
+    let dec: Record = from_slice(bytes.as_slice()).unwrap();
+    assert_eq!(
+        dec,
+        Record {
+            title: "partial",
+            raw: Bytes::new(b"\x09\x08"),
+            score: 0,
+            note: None,
+        }
+    );
+}
+
+#[test]
+fn ext_and_timestamps() {
+    let item = WithExt {
+        ext: Ext::new(7, vec![1, 2, 3, 4, 5]),
+        ts32: Timestamp::from_unix_secs(1_700_000_000),
+        ts64: Timestamp::new(1_700_000_000, 987_654_321).unwrap(),
+        ts96: Timestamp::new(-86_400, 123_456).unwrap(),
+    };
+
+    // Check canonical sizes of the 3 timestamp formats
+    assert_eq!(to_vec(&item.ts32).unwrap().len(), 6); // fixext4
+    assert_eq!(to_vec(&item.ts64).unwrap().len(), 10); // fixext8
+    assert_eq!(to_vec(&item.ts96).unwrap().len(), 15); // ext8(12)
+
+    let encoded = to_vec(&item).unwrap();
+    let decoded: WithExt = from_slice(encoded.as_slice()).unwrap();
+    assert_eq!(decoded, item);
+
+    // Roundtrip through Value preserves Ext & Timestamps
+    let v: Value = from_slice(encoded.as_slice()).unwrap();
+    assert_eq!(v.get("ts64").unwrap().as_timestamp(), Some(item.ts64));
+    assert_eq!(v.get("ext").unwrap().as_ext(), Some((7i8, &b"\x01\x02\x03\x04\x05"[..])));
+    let back: WithExt = from_value(v).unwrap();
+    assert_eq!(back, item);
+
+    // Invalid timestamp nanoseconds rejected
+    assert!(Timestamp::new(0, 1_000_000_000).is_err());
+}
+
+#[test]
+fn value_dom_non_string_keys_and_conversions() {
+    let v = Value::Map(
+        vec![
+        (Value::Int(Integer::from_i64(-5)), Value::Binary(vec![0xaa, 0xbb])),
+        (Value::Int(Integer::from_u64(u64::MAX)), Value::Bool(true)),
+        (Value::from("ext"), Value::Ext(12, vec![42])),
+        (Value::Nil, Value::F32(0.5)),
+    ],
+    );
+
+    let bytes = v.to_vec().unwrap();
+    let roundtrip = Value::from_slice(bytes.as_slice()).unwrap();
+    assert_eq!(roundtrip, v);
+
+    let from_rdr = Value::from_reader(Cursor::new(bytes)).unwrap();
+    assert_eq!(from_rdr, v);
+
+    // to_value / from_value roundtrip
+    let mut map = BTreeMap::new();
+    map.insert("a".to_string(), Point { x: 1, y: 2 });
+    map.insert("b".to_string(), Point { x: -3, y: 4 });
+    let mv = to_value(&map).unwrap();
+    assert_eq!(mv.get("a").unwrap().get("x").unwrap().as_i64(), Some(1));
+    let decoded: BTreeMap<String, Point> = from_value(mv).unwrap();
+    assert_eq!(decoded, map);
+}
+
+#[test]
+fn streaming_io_roundtrip() {
+    let mut ser = Serializer::new(Vec::<u8>::new());
+    let mut m = HashMap::new();
+    m.insert("k".to_string(), 123u32);
+    Point { x: 1, y: 2 }.serialize(&mut ser).unwrap();
+    Point { x: 3, y: 4 }.serialize(&mut ser).unwrap();
+    Point { x: 5, y: 6 }.serialize(&mut ser).unwrap();
+    let bytes = ser.into_inner();
+
+    let cursor = Cursor::new(bytes.clone());
+    let mut items = Vec::new();
+    for item in Deserializer::from_reader(cursor).into_iter::<Point>() {
+        items.push(item.unwrap());
+    }
+    assert_eq!(
+        items,
+        vec![Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, Point { x: 5, y: 6 }]
+    );
+
+    // Single from_reader rejects trailing data
+    let err = from_reader::<_, Point>(Cursor::new(bytes)).unwrap_err();
+    assert_eq!(err.classify(), Category::Syntax);
+}
+
+#[test]
+fn malformed_and_adversarial_inputs() {
+    // Empty input -> Eof
+    assert_eq!(from_slice::<i32>(&[]).unwrap_err().classify(), Category::Eof);
+
+    // Reserved marker 0xc1 -> Syntax
+    assert_eq!(from_slice::<Value>(&[0xc1]).unwrap_err().classify(), Category::Syntax);
+
+    // Truncated string -> Eof
+    assert_eq!(from_slice::<String>(&[0xa5, b'a', b'b']).unwrap_err().classify(), Category::Eof);
+
+    // Invalid UTF-8 in string -> Syntax
+    assert_eq!(
+        from_slice::<String>(&[0xa2, 0xff, 0xfe]).unwrap_err().classify(),
+        Category::Syntax
+    );
+
+    // Trailing bytes -> Syntax
+    assert_eq!(from_slice::<u8>(&[0x01, 0x02]).unwrap_err().classify(), Category::Syntax);
+
+    // Huge declared array length in truncated buffer -> Eof without OOM
+    let bomb = [0xdd, 0x7f, 0xff, 0xff, 0xff];
+    assert_eq!(from_slice::<Vec<u8>>(&bomb).unwrap_err().classify(), Category::Eof);
+
+    // Deeply nested arrays exceeding max depth -> Syntax
+    let mut deep = Vec::new();
+    for _ in 0..150 {
+        deep.push(0x91); // fixarray(1)
+    }
+    deep.push(0x00);
+    let err = from_slice::<Value>(deep.as_slice()).unwrap_err();
+    assert_eq!(err.classify(), Category::Syntax);
+
+    // Reserved 0xc1 inside enum and Ext -> Syntax (not Data)
+    assert_eq!(from_slice::<Shape>(&[0xc1]).unwrap_err().classify(), Category::Syntax);
+    assert_eq!(from_slice::<Ext>(&[0xc1]).unwrap_err().classify(), Category::Syntax);
+    assert_eq!(from_slice::<Timestamp>(&[0xc1]).unwrap_err().classify(), Category::Syntax);
+
+    // Ext32 with u32::MAX payload inside an ignored field -> Eof (no 1+n overflow!)
+    let ext32_bomb: [u8; 16] = [
+        0x82, 0xa5, b't', b'i', b't', b'l', b'e', 0xa1, b'x', 0xa1, b'z', 0xc9, 0xff, 0xff, 0xff,
+        0xff,
+    ];
+    assert_eq!(from_slice::<Record>(&ext32_bomb).unwrap_err().classify(), Category::Eof);
+}
+
+#[test]
+fn review_regressions_seq_float_int_enum_value() {
+    // 1. Over-long nested sequence must fail (not desync into outer tuple!)
+    let bad_nested = [0x92u8, 0x93, 1, 2, 99, 5];
+    assert_eq!(
+        from_slice::<(Point, i32)>(&bad_nested).unwrap_err().classify(),
+        Category::Data
+    );
+    // And in ValueDeserializer too
+    let bad_val = Value::Array(vec![Value::from(1), Value::from(2), Value::from(3)]);
+    assert_eq!(
+        from_value::<(i32, i32)>(bad_val).unwrap_err().classify(),
+        Category::Data
+    );
+
+    // 2. nil -> f32/f64 must fail (not silently yield NaN)
+    assert_eq!(from_slice::<f64>(&[0xc0]).unwrap_err().classify(), Category::Data);
+    assert_eq!(from_slice::<f32>(&[0xc0]).unwrap_err().classify(), Category::Data);
+    assert_eq!(from_value::<f64>(Value::Nil).unwrap_err().classify(), Category::Data);
+
+    // 3. float -> integer must fail (not wrap u64::MAX as f64 to 0)
+    let f_bytes = to_vec(&18446744073709551616.0f64).unwrap();
+    assert_eq!(from_slice::<u64>(f_bytes.as_slice()).unwrap_err().classify(), Category::Data);
+    assert_eq!(
+        from_value::<u64>(Value::F64(1.0)).unwrap_err().classify(),
+        Category::Data
+    );
+
+    // 4. Plain Value::Array cannot forge Ext or Timestamp via from_value
+    let forged = Value::Array(vec![Value::from(-1i8), Value::Binary(vec![0, 0, 0, 1])]);
+    assert!(from_value::<Ext>(forged.clone()).is_err());
+    assert!(from_value::<Timestamp>(forged).is_err());
+
+    // 5. Enum with signed-encoded non-negative index (I8(0)) & Array16(2) & Value::Array(2)
+    assert_eq!(from_slice::<Shape>(&[0xd0, 0x00]).unwrap(), Shape::Empty);
+    let arr16_enum = [
+        0xdcu8, 0x00, 0x02, 0xd0, 0x01, 0xcb, 0x40, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert_eq!(from_slice::<Shape>(&arr16_enum).unwrap(), Shape::Radius(2.5));
+    let val_arr_enum = Value::Array(vec![Value::from("Radius"), Value::F64(2.5)]);
+    assert_eq!(from_value::<Shape>(val_arr_enum).unwrap(), Shape::Radius(2.5));
+
+    // 6. Timestamp error message is not double-prefixed
+    let bad_ts = to_vec(&Ext::new(-1, vec![1, 2, 3])).unwrap();
+    let msg = from_slice::<Timestamp>(bad_ts.as_slice())
+        .unwrap_err()
+        .to_string();
+    assert!(!msg.contains("msgpack: msgpack:"));
+
+    // 7. Integer Ord, Hash, Serialize, Deserialize
+    let mut ints = vec![
+        Integer::from_u64(u64::MAX),
+        Integer::from_i64(-10),
+        Integer::from_i64(0),
+        Integer::from_i64(5),
+    ];
+    ints.sort();
+    assert_eq!(
+        ints,
+        vec![
+            Integer::from_i64(-10),
+            Integer::from_i64(0),
+            Integer::from_i64(5),
+            Integer::from_u64(u64::MAX),
+        ]
+    );
+    let enc_int = to_vec(&Integer::from_u64(u64::MAX)).unwrap();
+    assert_eq!(from_slice::<Integer>(enc_int.as_slice()).unwrap(), Integer::from_u64(u64::MAX));
+
+    // 8. Marker::FixNeg masks out-of-range values into 0xe0..=0xff
+    assert_eq!(Marker::FixNeg(-1).to_u8(), 0xff);
+    assert_eq!(Marker::FixNeg(-32).to_u8(), 0xe0);
+    assert!(Marker::FixNeg(0).to_u8() >= 0xe0);
+}
+
+#[cfg(feature = "chrono")]
+#[test]
+fn chrono_timestamp_conversion() {
+    use chrono::{TimeZone, Utc};
+
+    let dt = Utc.with_ymd_and_hms(2026, 6, 15, 12, 30, 45).unwrap();
+    let ts = Timestamp::from(dt);
+    let encoded = to_vec(&ts).unwrap();
+    let decoded: Timestamp = from_slice(encoded.as_slice()).unwrap();
+    assert_eq!(decoded.to_datetime_utc(), Some(dt));
+}
