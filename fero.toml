@@ -1,6 +1,6 @@
 [package]
 name = "msgpack"
-version = "0.1.1"
+version = "0.1.2"
 description = "MessagePack binary serializer, deserializer, streaming reader/writer, and Value DOM with serde support"
 license = "MIT"
 repository = "https://github.com/fero-crates/msgpack"
@@ -9,8 +9,8 @@ categories = ["encoding", "parser-implementations"]
 keywords = ["msgpack", "messagepack", "serde", "serialization", "binary"]
 
 [dependencies]
-serde = "0.1.6"
-chrono = { version = "0.2.0", optional = true }
+serde = "0.1.8"
+chrono = { version = "0.2.2", optional = true }
 
 [features]
 default = []
