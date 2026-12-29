@@ -430,3 +430,86 @@ fn chrono_timestamp_conversion() {
     let decoded: Timestamp = from_slice(encoded.as_slice()).unwrap();
     assert_eq!(decoded.to_datetime_utc(), Some(dt));
 }
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "t")]
+enum Event {
+    At { ts: Timestamp, n: i32 },
+    Raw(Blob),
+    Ping,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct Blob {
+    ext: Ext,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+enum Either {
+    At(Timestamp),
+    Num(i32),
+    Any(Value),
+}
+
+// serde keeps the content of these enums for a while; an extension value must
+// come out of that as it was.
+#[test]
+fn ext_inside_tagged_and_untagged_enums() {
+    let ts = Timestamp::new(1_700_000_000, 5).unwrap();
+    let events = vec![
+        Event::At {
+            ts,
+            n: 1,
+        },
+        Event::Raw(Blob {
+            ext: Ext::new(7, vec![1, 2, 3]),
+        }),
+        Event::Ping,
+    ];
+    assert_eq!(from_slice::<Vec<Event>>(&to_vec(&events).unwrap()).unwrap(), events);
+    assert_eq!(from_slice::<Vec<Event>>(&to_vec_compact(&events).unwrap()).unwrap(), events);
+    assert_eq!(from_value::<Vec<Event>>(to_value(&events).unwrap()).unwrap(), events);
+
+    let either = vec![Either::At(ts), Either::Num(3), Either::Any(Value::Ext(9, vec![0]))];
+    assert_eq!(from_slice::<Vec<Either>>(&to_vec(&either).unwrap()).unwrap(), either);
+    assert_eq!(from_value::<Vec<Either>>(to_value(&either).unwrap()).unwrap(), either);
+
+    let v = Value::Array(vec![Value::Ext(-5, vec![1; 20])]);
+    assert_eq!(from_slice::<Value>(&to_vec(&v).unwrap()).unwrap(), v);
+    let _: serde::de::IgnoredAny = from_value(v).unwrap();
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Sparse {
+    a: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    b: Option<i32>,
+    c: i32,
+}
+
+#[test]
+fn skipped_fields_keep_their_place() {
+    let s = Sparse {
+        a: 1,
+        b: None,
+        c: 3,
+    };
+    let bytes = to_vec_compact(&s).unwrap();
+    assert_eq!(bytes, [0x93, 1, 0xc0, 3]);
+    assert_eq!(from_slice::<Sparse>(&bytes).unwrap(), s);
+    let named = to_vec(&s).unwrap();
+    assert_eq!(named[0], 0x82);
+    assert_eq!(from_slice::<Sparse>(&named).unwrap(), s);
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Nothing;
+
+#[test]
+fn unit_structs_from_an_empty_array() {
+    assert_eq!(from_slice::<Nothing>(&[0x90]).unwrap(), Nothing);
+    assert_eq!(from_slice::<Nothing>(&[0xc0]).unwrap(), Nothing);
+    assert_eq!(from_value::<Nothing>(Value::Array(vec![])).unwrap(), Nothing);
+    assert!(from_slice::<Nothing>(&[0x91, 1]).is_err());
+}

@@ -605,18 +605,10 @@ impl<'de> Visitor<'de> for ValueVisitor {
         Ok(Value::Map(out))
     }
 
-    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> StdResult<Value, A::Error> {
-        let (variant_name, variant) = data.variant::<String>()?;
-        if variant_name.as_str() == EXT_STRUCT_NAME {
-            let (tag, bytes) = variant.newtype_variant::<(i8, ByteBuf)>()?;
-            return Ok(Value::Ext(tag, bytes.into_vec()));
-        }
-        Err(de::Error::custom(
-            format!(
-            "unexpected enum variant `{}` for msgpack::Value",
-            variant_name
-        ),
-        ))
+    // An extension value, the only newtype that a MessagePack value has.
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> StdResult<Value, D::Error> {
+        let (tag, bytes) = <(i8, ByteBuf)>::deserialize(d)?;
+        Ok(Value::Ext(tag, bytes.into_vec()))
     }
 }
 
@@ -1102,15 +1094,9 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
                 idx: 0,
                 pending_val: None,
             }),
-            Value::Ext(tag, data) => visitor.visit_enum(ValueEnumDe {
-                tag: Value::String(EXT_STRUCT_NAME.to_string()),
-                payload: Some(Value::Array(
-                    vec![
-                    Value::Int(Integer::from_i64(tag as i64)),
-                    Value::Binary(data),
-                ],
-                )),
-            }),
+            Value::Ext(tag, data) => {
+                visitor.visit_newtype_struct(ValueDeserializer(ext_parts(tag, data)))
+            }
         }
     }
 
@@ -1167,6 +1153,13 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
         }
     }
 
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &str, visitor: V) -> Result<V::Value> {
+        match &self.0 {
+            Value::Array(items) if items.is_empty() => visitor.visit_unit(),
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         name: &str,
@@ -1175,12 +1168,7 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
         if name == EXT_STRUCT_NAME {
             match self.0 {
                 Value::Ext(tag, data) => {
-                    return visitor.visit_newtype_struct(ValueDeserializer(Value::Array(
-                        vec![
-                            Value::Int(Integer::from_i64(tag as i64)),
-                            Value::Binary(data),
-                        ],
-                    )));
+                    return visitor.visit_newtype_struct(ValueDeserializer(ext_parts(tag, data)));
                 }
                 _ => {
                     return Err(Error::data(
@@ -1241,6 +1229,16 @@ impl<'de> Deserializer<'de> for ValueDeserializer {
             )),
         }
     }
+}
+
+// What the newtype of an extension value holds.
+fn ext_parts(tag: i8, data: Vec<u8>) -> Value {
+    Value::Array(
+        vec![
+        Value::Int(Integer::from_i64(tag as i64)),
+        Value::Binary(data),
+    ],
+    )
 }
 
 impl ValueDeserializer {

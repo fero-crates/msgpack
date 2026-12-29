@@ -357,6 +357,21 @@ impl<'a, W: io::Write> Compound<'a, W> {
     }
 }
 
+impl<'a, W: io::Write> Compound<'a, W> {
+    // A skipped field: nothing with names; without, a nil holds its place, so
+    // that the fields after it are still found.
+    fn skipped(&mut self) -> Result<()> {
+        if !self.ser.named {
+            if let Some(p) = &mut self.patched {
+                p.count += 1;
+            }
+            self.ser.maybe_spill()?;
+            wire::write_nil(&mut self.ser.out);
+        }
+        Ok(())
+    }
+}
+
 impl<'a, W: io::Write> SerializeSeq for Compound<'a, W> {
     type Ok = ();
     type Error = Error;
@@ -448,7 +463,7 @@ impl<'a, W: io::Write> SerializeStruct for Compound<'a, W> {
     }
 
     fn skip_field(&mut self, _key: &str) -> Result<()> {
-        Ok(())
+        self.skipped()
     }
 
     fn end(self) -> Result<()> {
@@ -472,7 +487,7 @@ impl<'a, W: io::Write> SerializeStructVariant for Compound<'a, W> {
     }
 
     fn skip_field(&mut self, _key: &str) -> Result<()> {
-        Ok(())
+        self.skipped()
     }
 
     fn end(self) -> Result<()> {

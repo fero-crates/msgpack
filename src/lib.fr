@@ -15,7 +15,9 @@
 //!   MessagePack maps (`{field_name: value}`), supporting `#[serde(default)]`,
 //!   `#[serde(skip_serializing_if)]`, unknown field skipping, and smooth schema evolution.
 //! - **Compact (array) mode** — [`to_vec_compact`] / [`to_writer_compact`]: encodes structs as
-//!   positional MessagePack arrays (`[v0, v1, ...]`) for minimal wire size.
+//!   positional MessagePack arrays (`[v0, v1, ...]`) for minimal wire size. A field left out by
+//!   `#[serde(skip_serializing_if)]` is a nil there, so its type must be one that can be read from
+//!   nil, such as an `Option`.
 //! - [`from_slice`] and [`from_reader`] automatically accept **both** map and array struct
 //!   encodings.
 //!
@@ -233,10 +235,12 @@ mod tests {
         assert_eq!(val.get("k0").unwrap().as_u64(), Some(0));
         assert_eq!(val.get("k1").unwrap().as_u64(), Some(1));
 
-        // Compact mode: hint 3, emit 2, skip 1 -> valid 2-element array.
+        // Compact mode: hint 3, emit 2, skip 1 -> an array with a nil in the
+        // place of the skipped field.
         let compact = crate::to_vec_compact(&s).unwrap();
         let cval: Value = crate::from_slice(compact.as_slice()).unwrap();
-        assert_eq!(cval.as_array().unwrap().len(), 2);
+        assert_eq!(cval.as_array().unwrap().len(), 3);
+        assert!(matches!(cval.get_index(2), Some(Value::Nil)));
         assert_eq!(cval.get_index(0).unwrap().as_u64(), Some(0));
         assert_eq!(cval.get_index(1).unwrap().as_u64(), Some(1));
 

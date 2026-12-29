@@ -699,67 +699,6 @@ impl<'de> SerdeDeserializer<'de> for ExtTupleDeserializer {
     }
 }
 
-struct StrKeyDeserializer(&'static str);
-
-impl<'de> SerdeDeserializer<'de> for StrKeyDeserializer {
-    type Error = Error;
-
-    fn is_human_readable(&self) -> bool {
-        false
-    }
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_str(self.0)
-    }
-}
-
-struct ExtEnumAccess {
-    tag: i8,
-    data: Vec<u8>,
-}
-
-impl<'de> EnumAccess<'de> for ExtEnumAccess {
-    type Error = Error;
-    type Variant = ExtEnumAccess;
-
-    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, ExtEnumAccess)> {
-        let v = seed.deserialize(StrKeyDeserializer(EXT_STRUCT_NAME))?;
-        Ok((v, self))
-    }
-}
-
-impl<'de> VariantAccess<'de> for ExtEnumAccess {
-    type Error = Error;
-
-    fn unit_variant(self) -> Result<()> {
-        Err(de::Error::invalid_type(
-            Unexpected::Other("MessagePack ext"),
-            &"unit variant",
-        ))
-    }
-
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
-        seed.deserialize(ExtTupleDeserializer {
-            tag: self.tag,
-            data: self.data,
-        })
-    }
-
-    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value> {
-        Err(de::Error::invalid_type(
-            Unexpected::Other("MessagePack ext"),
-            &visitor,
-        ))
-    }
-
-    fn struct_variant<V: Visitor<'de>>(self, _fields: &[&str], visitor: V) -> Result<V::Value> {
-        Err(de::Error::invalid_type(
-            Unexpected::Other("MessagePack ext"),
-            &visitor,
-        ))
-    }
-}
-
 // --- serde::Deserializer impl ------------------------------------------------
 
 impl<'de, 'a, R: Read<'de>> SerdeDeserializer<'de> for &'a mut Deserializer<R> {
@@ -875,7 +814,7 @@ impl<'de, 'a, R: Read<'de>> SerdeDeserializer<'de> for &'a mut Deserializer<R> {
             | Marker::Ext16
             | Marker::Ext32 => {
                 let (tag, data) = self.read_ext_parts(marker, pos)?;
-                visitor.visit_enum(ExtEnumAccess { tag, data })
+                visitor.visit_newtype_struct(ExtTupleDeserializer { tag, data })
             }
         };
         res.map_err(|e: Error| e.with_pos(pos))
@@ -981,6 +920,16 @@ impl<'de, 'a, R: Read<'de>> SerdeDeserializer<'de> for &'a mut Deserializer<R> {
             Some(_) => visitor.visit_some(self),
             None => Err(Error::eof(pos)),
         }
+    }
+
+    // (An empty array too, as rmp-serde writes it.)
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &str, visitor: V) -> Result<V::Value> {
+        let pos = self.read.position();
+        if self.read.peek_byte()? == Some(0x90) {
+            let _ = self.read.next_byte()?;
+            return visitor.visit_unit().map_err(|e: Error| e.with_pos(pos));
+        }
+        self.deserialize_any(visitor)
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
